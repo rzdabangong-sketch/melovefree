@@ -1,0 +1,74 @@
+小智 · 内置双视频版 APK（直接安装）
+====================================
+文件：小智_双视频版.apk（50MB，Release，v2 签名，Android 10+，arm64/v7a）
+包名：com.xiaozhi.ai
+
+⚠ 安装前必读：编译环境本轮被重置，签名证书与之前所有版本不同
+  旧证书 bc010b15…（Android Debug）/ 新证书 f16b9ce1…（Android Debug）
+  Android 不允许同包名不同签名覆盖安装，请**先卸载旧版**再装这一版；
+  OTA / WebSocket 地址需在「设置」里重新填一次。
+  已把签名密钥 debug.keystore 固化进工程并在 build.gradle.kts 显式引用，
+  以后再编译证书不会再变，可正常覆盖安装。
+
+一、按你的要求做的四件事
+--------------------------
+1) 两个视频直接放进去、直接播放视频
+   builtin_idle.mp4（待机.mp4）→ 待机槽
+   builtin_talk.mp4（说话.mp4）→ 说话槽
+   不再转 GIF / animated WebP / 帧动画，VideoView 直接播 MP4。
+   进 App 首次组合时由 MotionAssets.ensureBuiltin() 从 assets 释放到
+   App 私有目录（VideoView 只能读文件路径，不能直接读 assets），
+   用临时文件 + 重命名避免读到写了一半的 mp4。
+   说话状态自动切「说话视频」，待机/挂断/空闲切「待机视频」，循环播放。
+
+2) 去掉背景音
+   源视频各带 AAC 音轨，ffmpeg -an 去掉（视频流 -c:v copy 直拷，无损）。
+   代码里再加双保险：mp.setVolume(0f, 0f) 静音 +
+   VideoView.setAudioFocusRequest(AUDIOFOCUS_NONE) 不申请音频焦点，
+   避免视频播放与 TTS 语音互相抢焦点。
+   内置素材经 ffprobe 确认：只有 1 条 h264 video 流，无 audio 流。
+
+3) 统一画布，切换不跳
+   待机源 768×1344、说话源 720×960，比例不同，直接播会在同一容器里
+   一大一小、带不同底色留白。用 ffmpeg 等比缩放 + 补边统一到
+   760×1240（与形象容器 aspectRatio 完全一致），保留全部人物内容、
+   不裁头不裁脚；H.264 Main / yuv420p / faststart，兼容 Android 10+。
+   待机 5.17s / 124 帧，说话 6.04s / 145 帧，均 24fps 原速循环。
+
+4) 保留说话特效
+   矩形视频画面会盖住原先画在它下面的光效层，所以把眨眼柔光与
+   语音波形移到视频之上的叠加 Canvas；表情徽章、心情光晕、环绕光点、
+   轻摆呼吸照常。点击人物的僵硬姿势帧与文字回复仍是删掉的状态。
+
+二、这版保留的全部能力
+----------------------
+· 开始 / 待机 / 挂断三按钮；待机低耗语音唤醒监听
+· 语音音量本地意图路由、MCP 手机控制（音量/应用/电话）
+· 语音「退出」「挂断」指令、裸 JSON-RPC 分发
+· 表情徽章轮换（llm emotion 映射）、语音波形、眨眼柔光
+· Opus JNI 上下行、AEC+NS、OTA 激活、自动重连
+· 独立麦克风应用图标（不用虚拟形象当图标）
+· 「形象动画」对话框仍可导入自己的 GIF / WebP / MP4 覆盖任一槽位，
+  或点「恢复内置视频」回到这两段内置 MP4。
+
+三、验证
+--------
+JDK 17.0.21 + Gradle 8.11.1 + Android SDK(35 / 34 / NDK r27c / CMake 3.22.1)，
+:app:assembleRelease BUILD SUCCESSFUL。
+已验证：v2 签名、badging、权限、APK 内两段 MP4 流信息（无音轨、760×1240）、
+dex 内 ensureBuiltin / builtin_idle.mp4 / builtin_talk.mp4 /
+setAudioFocusRequest / setVolume / 恢复内置视频 / ThreeButtonBar /
+startWakeMonitor / VoiceVolumeParser / McpHandler 全部齐全。
+预览图为两段视频的关键帧与逻辑示意。
+
+四、边界（如实说）
+------------------
+· 未做真机实测：这边没有安卓设备，也没有可连的小智服务端做端到端联调。
+  VideoView 对 H.264 Main 的兼容性较广，但个别 ROM 若有解码差异，
+  可在「形象动画」里改用 GIF / WebP 槽位。
+· 两段视频背景不同（待机白底、说话灰渐变底），切换时会看到底色变化；
+  这是源素材本身的差异，按"直接播放视频即可"的要求没有做抠像。
+  人物取景也不同（待机全身、说话到大腿），切换时人物大小会有变化。
+· 视频是循环帧播放，不随 TTS 音量逐音节驱动口型；说「开始说话」时
+  切到说话视频、说完切回待机视频，符合现有 speaking 状态链路。
+· 视频不透明，会盖住背景光晕；波形/徽章/柔光已移到视频之上。

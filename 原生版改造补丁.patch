@@ -1,0 +1,2230 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -19,16 +19,28 @@
+     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+     
+-    <!-- MCP功能相关权限 -->
++    <!-- MCP/手机控制相关权限 -->
+     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
++    <uses-permission android:name="android.permission.CALL_PHONE" />
++    <!-- Android 11+ 读取完整应用列表 -->
++    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
++        tools:ignore="QueryAllPackagesPermission" />
++
++    <!-- 包可见性：即使系统限制 QUERY_ALL_PACKAGES 也能列出可启动应用 -->
++    <queries>
++        <intent>
++            <action android:name="android.intent.action.MAIN" />
++            <category android:name="android.intent.category.LAUNCHER" />
++        </intent>
++    </queries>
+ 
+     <application
+         android:allowBackup="true"
+         android:dataExtractionRules="@xml/data_extraction_rules"
+         android:fullBackupContent="@xml/backup_rules"
+-        android:icon="@drawable/doubao"
++        android:icon="@drawable/app_icon"
+         android:label="@string/app_name"
+-        android:roundIcon="@drawable/doubao_round"
++        android:roundIcon="@drawable/app_icon_round"
+         android:supportsRtl="true"
+         android:theme="@style/Theme.Yuansheng"
+         android:networkSecurityConfig="@xml/network_security_config"
+--- a/app/src/main/java/com/xiaozhi/ai/MainActivity.kt
++++ b/app/src/main/java/com/xiaozhi/ai/MainActivity.kt
+@@ -60,6 +60,14 @@
+                     color = DarkColorScheme.background
+                 ) {
+                     val conversationViewModel: ConversationViewModel = viewModel()
++                    val activity = context as? ComponentActivity
++
++                    // 语音说出「退出应用/退出小智」时真正退出 App
++                    LaunchedEffect(Unit) {
++                        conversationViewModel.exitApp.collect {
++                            activity?.finish()
++                        }
++                    }
+                     
+                     NavHost(
+                         navController = navController,
+--- a/app/src/main/java/com/xiaozhi/ai/ui/ConversationScreen.kt
++++ b/app/src/main/java/com/xiaozhi/ai/ui/ConversationScreen.kt
+@@ -40,6 +40,8 @@
+ import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.Apps
++import androidx.compose.material.icons.outlined.PlayArrow
+ import androidx.compose.material.icons.outlined.Call
+ import androidx.compose.material.icons.outlined.Close
+ import androidx.compose.material.icons.outlined.Settings
+@@ -48,6 +50,7 @@
+ import androidx.compose.material3.ButtonDefaults
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
++import androidx.compose.material3.OutlinedButton
+ import androidx.compose.material3.Scaffold
+ import androidx.compose.material3.Surface
+ import androidx.compose.material3.Text
+@@ -120,7 +123,8 @@
+     val permissionsState = rememberMultiplePermissionsState(
+         permissions = listOf(
+             android.Manifest.permission.RECORD_AUDIO,
+-            android.Manifest.permission.MODIFY_AUDIO_SETTINGS
++            android.Manifest.permission.MODIFY_AUDIO_SETTINGS,
++            android.Manifest.permission.CALL_PHONE
+         )
+     )
+ 
+@@ -172,6 +176,11 @@
+     errorMessage: String?,
+     viewModel: ConversationViewModel
+ ) {
++    var showPhoneControl by remember { mutableStateOf(false) }
++    var showMotion by remember { mutableStateOf(false) }
++    val autoMode by viewModel.autoMode.collectAsState()
++    val standby by viewModel.standby.collectAsState()
++
+     Scaffold(
+         modifier = Modifier
+             .fillMaxSize()
+@@ -182,6 +191,8 @@
+             TopBar(
+                 showSubtitles = showSubtitles,
+                 onShowSettings = onShowSettings,
++                onShowPhoneControl = { showPhoneControl = true },
++                onShowMotion = { showMotion = true },
+                 onToggleSubtitles = onToggleSubtitles
+             )
+         }
+@@ -201,7 +212,7 @@
+             Column(
+                 modifier = Modifier
+                     .fillMaxSize()
+-                    .padding(horizontal = 24.dp),
++                    .padding(horizontal = 8.dp),
+                 horizontalAlignment = Alignment.CenterHorizontally,
+                 verticalArrangement = Arrangement.Top
+             ) {
+@@ -214,20 +225,23 @@
+                     )
+                 } else {
+                     Spacer(modifier = Modifier.height(60.dp))
+-                    CenterPanel(state = state, isConnected = isConnected)
++                    CenterPanel(state = state, isConnected = isConnected, viewModel = viewModel)
+                     Spacer(modifier = Modifier.weight(1f))
+                 }
+                 
+-                CallControlBar(
++                ThreeButtonBar(
+                     isConnected = isConnected,
+-                    onStartCall = {
++                    autoMode = autoMode,
++                    standby = standby,
++                    onStart = {
+                         if (hasPermissions) {
+-                            viewModel.connect()
++                            viewModel.startCall()
+                         } else {
+                             onRequestPermissions()
+                         }
+                     },
+-                    onHangup = { viewModel.disconnect() }
++                    onStandby = { viewModel.enterStandby() },
++                    onHangup = { viewModel.fullHangup() }
+                 )
+             }
+ 
+@@ -285,12 +299,21 @@
+             containerColor = Color(0xFFFDFBFF)
+         )
+     }
++
++    if (showPhoneControl) {
++        PhoneControlDialog(viewModel = viewModel) { showPhoneControl = false }
++    }
++    if (showMotion) {
++        MotionDialog(viewModel = viewModel) { showMotion = false }
++    }
+ }
+ 
+ @Composable
+ private fun TopBar(
+     showSubtitles: Boolean,
+     onShowSettings: () -> Unit,
++    onShowPhoneControl: () -> Unit,
++    onShowMotion: () -> Unit,
+     onToggleSubtitles: () -> Unit
+ ) {
+     Box(
+@@ -313,6 +336,36 @@
+             )
+         }
+ 
++        Box(
++            modifier = Modifier
++                .align(Alignment.CenterStart)
++                .padding(start = 104.dp)
++                .clickable(onClick = onShowMotion)
++                .padding(8.dp)
++        ) {
++            Icon(
++                imageVector = Icons.Outlined.PlayArrow,
++                contentDescription = "形象动画",
++                tint = AuraPrimary,
++                modifier = Modifier.size(24.dp)
++            )
++        }
++
++        Box(
++            modifier = Modifier
++                .align(Alignment.CenterStart)
++                .padding(start = 52.dp)
++                .clickable(onClick = onShowPhoneControl)
++                .padding(8.dp)
++        ) {
++            Icon(
++                imageVector = Icons.Outlined.Apps,
++                contentDescription = "手机控制",
++                tint = AuraPrimary,
++                modifier = Modifier.size(24.dp)
++            )
++        }
++
+         Text(
+             text = "xiaozhi",
+             color = AuraPrimary,
+@@ -378,38 +431,17 @@
+ @Composable
+ private fun CenterPanel(
+     state: ConversationState,
+-    isConnected: Boolean
++    isConnected: Boolean,
++    viewModel: ConversationViewModel
+ ) {
+-    val pulse = rememberInfiniteTransition(label = "orbPulse")
+-    val scale by pulse.animateFloat(
+-        initialValue = 0.96f,
+-        targetValue = 1.04f,
+-        animationSpec = infiniteRepeatable(
+-            animation = tween(1800),
+-            repeatMode = RepeatMode.Reverse
+-        ),
+-        label = "orbScale"
+-    )
+-
+     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+-        Box(
++        AnimatedPortrait(
++            state = state,
++            isConnected = isConnected,
++            viewModel = viewModel,
+             modifier = Modifier
+-                .size(240.dp)
+-                .scale(if (state == ConversationState.LISTENING || state == ConversationState.SPEAKING) scale else 1f)
+-                .shadow(24.dp, CircleShape, ambientColor = AuraPrimary.copy(alpha = 0.15f))
+-                .background(Color.White.copy(alpha = 0.3f), CircleShape)
+-                .border(BorderStroke(4.dp, Color.White), CircleShape)
+-                .padding(4.dp)
+-        ) {
+-            Image(
+-                painter = painterResource(id = com.xiaozhi.ai.R.drawable.doubao),
+-                contentDescription = "Doubao",
+-                modifier = Modifier
+-                    .fillMaxSize()
+-                    .clip(CircleShape),
+-                contentScale = ContentScale.Crop
+-            )
+-        }
++                .fillMaxWidth()
++        )
+ 
+         Spacer(modifier = Modifier.height(26.dp))
+         Text(
+@@ -513,31 +545,50 @@
+ }
+ 
+ @Composable
+-private fun CallControlBar(
++private fun ThreeButtonBar(
+     isConnected: Boolean,
+-    onStartCall: () -> Unit,
++    autoMode: Boolean,
++    standby: Boolean,
++    onStart: () -> Unit,
++    onStandby: () -> Unit,
+     onHangup: () -> Unit
+ ) {
+-    val backgroundColor = if (isConnected) Color(0xFFBD1620) else Color(0xFF4CAF50)
+-    val icon = if (isConnected) Icons.Outlined.Close else Icons.Outlined.Call
+-    val onClick = if (isConnected) onHangup else onStartCall
+-
+-    Box(
+-        modifier = Modifier
+-            .padding(vertical = 14.dp)
+-            .size(82.dp)
+-            .shadow(8.dp, CircleShape)
+-            .background(backgroundColor, CircleShape)
+-            .clip(CircleShape)
+-            .clickable(onClick = onClick),
+-        contentAlignment = Alignment.Center
++    val status = when {
++        standby -> "待机 · 语音唤醒中（说句话自动开始）"
++        autoMode -> "连续对话中 · 说「挂断」或点待机"
++        isConnected -> "已连接 · 待机中"
++        else -> "未连接 · 点「开始」连接"
++    }
++    Column(
++        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
++        horizontalAlignment = Alignment.CenterHorizontally
+     ) {
+-        Icon(
+-            imageVector = icon,
+-            contentDescription = if (isConnected) "挂断" else "通话",
+-            tint = Color.White,
+-            modifier = Modifier.size(32.dp)
+-        )
++        Text(status, fontSize = 12.sp, color = Color(0xFF9A8FC0),
++            modifier = Modifier.padding(bottom = 8.dp))
++        Row(
++            modifier = Modifier.fillMaxWidth(),
++            horizontalArrangement = Arrangement.spacedBy(10.dp)
++        ) {
++            Button(
++                onClick = onStart,
++                modifier = Modifier.weight(1f).height(52.dp),
++                shape = RoundedCornerShape(16.dp),
++                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50))
++            ) { Text("开始", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
++
++            OutlinedButton(
++                onClick = onStandby,
++                modifier = Modifier.weight(1f).height(52.dp),
++                shape = RoundedCornerShape(16.dp)
++            ) { Text("待机", color = AuraPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
++
++            Button(
++                onClick = onHangup,
++                modifier = Modifier.weight(1f).height(52.dp),
++                shape = RoundedCornerShape(16.dp),
++                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFBD1620))
++            ) { Text("挂断", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
++        }
+     }
+ }
+ 
+--- a/app/src/main/java/com/xiaozhi/ai/viewmodel/ConversationViewModel.kt
++++ b/app/src/main/java/com/xiaozhi/ai/viewmodel/ConversationViewModel.kt
+@@ -16,6 +16,9 @@
+ import com.xiaozhi.ai.network.WebSocketEvent
+ import com.xiaozhi.ai.network.WebSocketManager
+ import com.xiaozhi.ai.network.OtaService
++import com.xiaozhi.ai.control.McpHandler
++import com.xiaozhi.ai.control.PhoneController
++import com.xiaozhi.ai.control.VoiceVolumeParser
+ import kotlinx.coroutines.flow.*
+ import kotlinx.coroutines.launch
+ 
+@@ -42,6 +45,18 @@
+     private val webSocketManager = WebSocketManager(application)
+     private val audioManager = EnhancedAudioManager(application)
+     private val otaService = OtaService()
++    private val phoneController = PhoneController(application)
++    private val mcpHandler = McpHandler(
++        controller = phoneController,
++        send = { msg -> webSocketManager.sendTextMessage(msg) },
++        onEvent = { note ->
++            Log.d(TAG, "手机控制: $note")
++            addMessage(Message(role = MessageRole.SYSTEM, content = "手机控制: $note"))
++        },
++        // 本地已按语音指令调过音量时，短时间忽略服务端重复下发的 MCP 音量调用，
++        // 避免「调大一点」被本地 +20 一次、服务端再 +20 一次
++        suppressVolume = { suppressRemoteVolume() }
++    )
+ 
+     // 状态管理
+     private val _state = MutableStateFlow(ConversationState.IDLE)
+@@ -71,8 +86,33 @@
+     private val configManager = ConfigManager(application)
+     private var config = configManager.loadConfig()
+     
+-    // 多轮对话支持
+-    private var isAutoMode = false
++    // 多轮对话支持（StateFlow 供 UI 观察）
++    private val _isAutoMode = MutableStateFlow(false)
++    val autoMode: StateFlow<Boolean> = _isAutoMode.asStateFlow()
++
++    // 待机状态（挂断对话但保持连接，并开启低耗语音唤醒监听）
++    private val _standby = MutableStateFlow(false)
++    val standby: StateFlow<Boolean> = _standby.asStateFlow()
++
++    // 自定义动画素材版本（导入 GIF/WebP/MP4 后 +1，触发形象层重载）
++    private val _motionVersion = MutableStateFlow(0)
++    val motionVersion: StateFlow<Int> = _motionVersion.asStateFlow()
++
++    // 服务端 llm 情绪（供形象表情互动使用）
++    private val _emotion = MutableStateFlow("")
++    val emotion: StateFlow<String> = _emotion.asStateFlow()
++
++    // 语音「退出应用」指令 → 通知 Activity finish
++    private val _exitApp = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
++    val exitApp: SharedFlow<Unit> = _exitApp.asSharedFlow()
++
++    // 语音挂断后屏蔽服务端迟到的 TTS，直到用户重新发起一轮
++    private var commandHangup = false
++
++    // 本地语音音量指令执行时刻，用于抑制服务端重复调用（4 秒窗口）
++    private var lastLocalVolumeAt = 0L
++    private fun suppressRemoteVolume(): Boolean =
++        lastLocalVolumeAt > 0 && System.currentTimeMillis() - lastLocalVolumeAt < 4000L
+     private var currentUserMessage: String? = null
+ 
+     // 音频初始化状态
+@@ -321,9 +361,12 @@
+             is WebSocketEvent.Connected -> {
+                 Log.d(TAG, "WebSocket连接成功")
+                 _isConnected.value = true
++                _standby.value = false
+                 _state.value = ConversationState.IDLE
+                 _errorMessage.value = null
+                 
++                // 上报旧版 IoT 描述符（MCP 由服务端主动 initialize/tools/list）
++                webSocketManager.sendTextMessage(mcpHandler.iotDescriptors())
+                 // 连接成功后自动进入对话模式
+                 startAutoConversation()
+             }
+@@ -381,6 +424,8 @@
+                         ))
+                         // STT结果表示用户说话结束，停止录音
+                         audioManager.stopRecording()
++                        // 本地语音指令优先处理（退出/挂断），不等服务端 LLM 编排
++                        if (handleVoiceCommand(text)) return
+                         _state.value = ConversationState.PROCESSING
+                     }
+                 }
+@@ -390,6 +435,7 @@
+                     val emotion = json.get("emotion")?.asString
+                     val text = json.get("text")?.asString
+                     Log.d(TAG, "收到表情: $emotion, 文本: $text")
++                    if (!emotion.isNullOrEmpty()) _emotion.value = emotion
+                     if (!text.isNullOrEmpty()) {
+                         updateAssistantMessage(text)
+                     }
+@@ -397,6 +443,12 @@
+                 
+                 "tts" -> {
+                     val state = json.get("state")?.asString
++                    // 语音挂断之后服务端可能仍推来这一轮的 TTS，直接吞掉，避免「挂不断」
++                    if (commandHangup) {
++                        audioManager.stopPlaying()
++                        _state.value = ConversationState.IDLE
++                        return
++                    }
+                     when (state) {
+                         "sentence_start" -> {
+                             // TTS句子开始，显示要播放的文本
+@@ -427,8 +479,9 @@
+                             audioManager.stopPlaying()
+                             Log.d(TAG, "TTS播放结束")
+                             
++                            _emotion.value = ""
+                             // 根据模式决定下一步
+-                            if (isAutoMode) {
++                            if (_isAutoMode.value) {
+                                 // 自动模式：继续下一轮对话
+                                 startNextRound()
+                             } else {
+@@ -438,6 +491,14 @@
+                         }
+                     }
+                 }
++
++                else -> {
++                    // 个别服务端直接发内层 JSON-RPC（无外层 type），别静默丢弃
++                    if (json.has("method") || json.has("jsonrpc")) {
++                        Log.d(TAG, "收到裸 JSON-RPC 控制消息，转交 MCP 处理器")
++                        mcpHandler.handle(message)
++                    }
++                }
+             }
+         } catch (e: Exception) {
+             Log.e(TAG, "解析文本消息失败", e)
+@@ -480,7 +541,9 @@
+             return
+         }
+ 
+-        isAutoMode = false
++        _isAutoMode.value = false
++        commandHangup = false
++        _standby.value = false
+         _state.value = ConversationState.LISTENING
+         audioManager.startRecording()
+         
+@@ -497,7 +560,9 @@
+             return
+         }
+ 
+-        isAutoMode = true
++        _isAutoMode.value = true
++        commandHangup = false
++        _standby.value = false
+         _state.value = ConversationState.LISTENING
+         audioManager.startRecording()
+         
+@@ -544,11 +609,12 @@
+      * 开始下一轮对话（自动模式）
+      */
+     private fun startNextRound() {
+-        if (!isAutoMode || !_isConnected.value) {
++        if (!_isAutoMode.value || !_isConnected.value) {
+             _state.value = ConversationState.IDLE
+             return
+         }
+ 
++        _standby.value = false
+         _state.value = ConversationState.LISTENING
+         audioManager.startRecording()
+         
+@@ -579,6 +645,124 @@
+         Log.d(TAG, "发送设备初始化消息")
+     }
+ 
++    /** 本地语音指令词表：说这些词不需要服务端 LLM 编排，立即在本机执行 */
++    private val exitAppWords = listOf(
++        "退出应用", "关闭应用", "退出小智", "关闭小智", "退出程序", "关闭程序",
++        "退出软件", "关闭软件", "退下吧", "退出吧"
++    )
++    private val hangupWords = listOf(
++        "挂断", "结束对话", "退出对话", "停止对话", "不聊了", "别聊了", "别说了",
++        "不用说了", "结束", "再见", "拜拜", "先这样", "闭嘴", "到此为止"
++    )
++
++    /**
++     * 处理 STT 文本里的本地控制指令，返回是否已消费（消费后不再进入 PROCESSING）
++     */
++    private fun handleVoiceCommand(text: String): Boolean {
++        val t = text.trim().replace(Regex("[，。！？、,.!?\\s]"), "")
++        if (t.isEmpty()) return false
++        // 「退出」单独说就是退出应用（用户明确要求），复合词如「退出对话」走挂断
++        if (t == "退出" || t == "退下" || exitAppWords.any { t.contains(it) }) {
++            hangUp("exit_app")
++            addMessage(Message(role = MessageRole.SYSTEM, content = "收到退出指令，正在退出应用"))
++            _exitApp.tryEmit(Unit)
++            return true
++        }
++        if (hangupWords.any { t == it || t.contains(it) }) {
++            hangUp("voice_hangup")
++            if (_isConnected.value) enterStandby()
++            addMessage(Message(role = MessageRole.SYSTEM,
++                content = if (_isConnected.value) "收到「挂断」，已进入待机；说句话可语音唤醒"
++                else "收到「挂断」，已结束对话"))
++            return true
++        }
++        // 音量指令：本机直接执行，不依赖服务端是否把意图编排成 MCP tools/call。
++        // 返回 false 让对话继续走 PROCESSING，服务端仍可正常回复；
++        // 若服务端随后又下发 tools/call，由 suppressRemoteVolume() 挡住重复调节。
++        when (val vol = VoiceVolumeParser.parse(t)) {
++            is VoiceVolumeParser.Intent.Absolute -> {
++                lastLocalVolumeAt = System.currentTimeMillis()
++                val r = phoneController.setVolumePercent(vol.value)
++                addMessage(Message(role = MessageRole.SYSTEM, content = "语音调音量：$r"))
++                Log.d(TAG, "本地语音音量指令 → $r")
++                return false
++            }
++            is VoiceVolumeParser.Intent.Relative -> {
++                lastLocalVolumeAt = System.currentTimeMillis()
++                val r = phoneController.adjustVolume(vol.delta)
++                addMessage(Message(role = MessageRole.SYSTEM, content = "语音调音量：$r"))
++                Log.d(TAG, "本地语音音量指令 → $r")
++                return false
++            }
++            VoiceVolumeParser.Intent.Query -> {
++                val v = phoneController.getVolumePercent()
++                addMessage(Message(role = MessageRole.SYSTEM, content = "当前媒体音量：$v%"))
++                return false
++            }
++            VoiceVolumeParser.Intent.None -> {}
++        }
++        return false
++    }
++
++    /** 挂断：退出自动连续对话、停录停播、通知服务端中止、回到空闲（不断开连接） */
++    fun hangUp(reason: String = "user_hangup") {
++        Log.d(TAG, "挂断对话: $reason")
++        _isAutoMode.value = false
++        commandHangup = true
++        _emotion.value = ""
++        audioManager.stopRecording()
++        audioManager.stopPlaying()
++        webSocketManager.sendAbort(reason)
++        _state.value = ConversationState.IDLE
++    }
++
++    /** 「开始」按钮：未连接先连（连上后自动进入对话），已连接直接开始一轮自动对话 */
++    fun startCall() {
++        if (!_isConnected.value) {
++            connect()
++        } else if (_state.value == ConversationState.IDLE) {
++            startAutoConversation()
++        }
++    }
++
++    /** 「待机」按钮：结束当前对话但不断开连接，开启低耗语音唤醒监听 */
++    @SuppressLint("MissingPermission")
++    fun enterStandby() {
++        if (!_isConnected.value) {
++            // 没连接时待机只停本地音频，不启动监听
++            audioManager.stopWakeMonitor()
++            audioManager.stopRecording()
++            audioManager.stopPlaying()
++            _standby.value = false
++            return
++        }
++        hangUp("standby")
++        _standby.value = true
++        audioManager.startWakeMonitor {
++            // 回调在音频 IO 线程，切回主线程启动对话
++            viewModelScope.launch {
++                if (!_standby.value) return@launch
++                Log.d(TAG, "待机语音唤醒 → 开始对话")
++                _standby.value = false
++                audioManager.stopWakeMonitor()
++                addMessage(Message(role = MessageRole.SYSTEM, content = "已唤醒，开始对话"))
++                if (_state.value == ConversationState.IDLE) startAutoConversation()
++            }
++        }
++    }
++
++    /** 「挂断」按钮：退出待机、关闭唤醒监听、完全断开连接 */
++    fun fullHangup() {
++        _standby.value = false
++        audioManager.stopWakeMonitor()
++        disconnect()
++    }
++
++    /** 导入自定义动画后通知形象层重载 */
++    fun bumpMotion() {
++        _motionVersion.value = _motionVersion.value + 1
++    }
++
+     /**
+      * 打断当前对话
+      */
+@@ -590,7 +774,7 @@
+         webSocketManager.sendAbort("user_interrupt")
+         
+         // 退出自动模式
+-        isAutoMode = false
++        _isAutoMode.value = false
+         _state.value = ConversationState.IDLE
+         Log.d(TAG, "用户打断对话")
+     }
+@@ -600,12 +784,15 @@
+      */
+     fun disconnect() {
+         Log.d(TAG, "正在断开连接...")
++        commandHangup = false
++        _standby.value = false
++        audioManager.stopWakeMonitor()
+         audioManager.stopRecording()
+         audioManager.stopPlaying()
+         webSocketManager.disconnect()
+         _isConnected.value = false
+         _state.value = ConversationState.IDLE
+-        isAutoMode = false
++        _isAutoMode.value = false
+     }
+ 
+     /**
+@@ -650,7 +837,7 @@
+      * 停止自动对话模式
+      */
+     fun stopAutoConversation() {
+-        isAutoMode = false
++        _isAutoMode.value = false
+         audioManager.stopRecording()
+         audioManager.stopPlaying()
+         
+@@ -709,15 +896,13 @@
+      * 处理MCP消息
+      */
+     private fun handleMCPMessage(message: String) {
+-        Log.d(TAG, "收到MCP消息: $message")
+-        
+-        // 添加MCP消息到对话列表（可选）
+-        addMessage(Message(
+-            role = MessageRole.SYSTEM,
+-            content = "MCP: $message"
+-        ))
++        Log.d(TAG, "收到MCP/IoT消息: $message")
++        mcpHandler.handle(message)
+     }
+ 
++    /** 供本地控制面板直接调用（不连服务也能测试手机控制能力） */
++    fun phone(): PhoneController = phoneController
++
+     override fun onCleared() {
+         super.onCleared()
+         audioManager.cleanup()
+--- a/app/src/main/java/com/xiaozhi/ai/network/WebSocketManager.kt
++++ b/app/src/main/java/com/xiaozhi/ai/network/WebSocketManager.kt
+@@ -104,7 +104,18 @@
+                 Log.d(TAG, "收到文本消息: $text")
+                 scope.launch {
+                     handleTextMessage(text)
+-                    _events.emit(WebSocketEvent.TextMessage(text))
++                    // MCP / IoT 控制消息走独立事件，交给 McpHandler 执行真实手机操作并回包
++                    val isControl = try {
++                        val j = gson.fromJson(text, JsonObject::class.java)
++                        val t = j?.get("type")?.asString
++                        t == "mcp" || t == "iot" ||
++                            (t == null && (j?.has("method") == true || j?.has("jsonrpc") == true))
++                    } catch (_: Exception) { false }
++                    if (isControl) {
++                        _events.emit(WebSocketEvent.MCPMessage(text))
++                    } else {
++                        _events.emit(WebSocketEvent.TextMessage(text))
++                    }
+                 }
+             }
+ 
+--- a/app/src/main/java/com/xiaozhi/ai/audio/EnhancedAudioManager.kt
++++ b/app/src/main/java/com/xiaozhi/ai/audio/EnhancedAudioManager.kt
+@@ -42,6 +42,8 @@
+ 
+     private var audioRecord: AudioRecord? = null
+     private var isRecording = false
++    private var isWakeMonitoring = false
++    private var wakeCallback: (() -> Unit)? = null
+     private var isPlayingState = false
+     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+     
+@@ -175,6 +177,8 @@
+      */
+     fun startRecording() {
+         if (isRecording) return
++        // 唤醒监听与主录音复用同一 AudioRecord，必须先让出
++        stopWakeMonitor()
+ 
+         audioRecord?.let { record ->
+             try {
+@@ -207,6 +211,68 @@
+     }
+ 
+     /**
++     * 待机语音唤醒监听：复用同一个 AudioRecord，只读 20ms 短帧算能量，
++     * 不做 Opus 编码、不上传，功耗极低。连续多帧超过自适应噪声底才触发唤醒，
++     * 避免偶发噪声误唤醒。与 startRecording 互斥（待机 vs 对话）。
++     */
++    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
++    fun startWakeMonitor(onWake: () -> Unit) {
++        if (isWakeMonitoring || isRecording) return
++        val record = audioRecord ?: return
++        try {
++            wakeCallback = onWake
++            record.startRecording()
++            isWakeMonitoring = true
++            Log.d(TAG, "待机语音唤醒监听已启动")
++            scope.launch {
++                val frame = ByteArray(RECORD_SAMPLE_RATE * 20 / 1000 * 2) // 20ms @16k mono 16bit
++                var noiseFloor = 120.0          // 初始噪声底
++                var hotFrames = 0
++                val cb = wakeCallback
++                while (isWakeMonitoring) {
++                    val n = record.read(frame, 0, frame.size)
++                    if (n <= 0) continue
++                    var sum = 0.0
++                    var i = 0
++                    while (i + 1 < n) {
++                        val s = ((frame[i].toInt() and 0xFF) or (frame[i + 1].toInt() shl 8)).toShort()
++                        sum += s.toDouble() * s
++                        i += 2
++                    }
++                    val rms = kotlin.math.sqrt(sum / (n / 2))
++                    // 缓慢跟随环境噪声，只有明显高于噪声底的连续语音才唤醒
++                    noiseFloor += (rms - noiseFloor) * 0.02
++                    val threshold = kotlin.math.max(noiseFloor * 2.6, 420.0)
++                    if (rms > threshold) hotFrames++ else hotFrames = 0
++                    if (hotFrames >= 4) {          // 约 80ms 连续人声
++                        hotFrames = 0
++                        Log.d(TAG, "检测到语音，触发唤醒")
++                        cb?.invoke()
++                        // 回调方会停止监听并开始对话；此处稍等避免重复触发
++                        delay(300)
++                    }
++                }
++            }
++        } catch (e: Exception) {
++            Log.e(TAG, "启动唤醒监听失败", e)
++            isWakeMonitoring = false
++        }
++    }
++
++    /** 停止待机唤醒监听 */
++    fun stopWakeMonitor() {
++        if (!isWakeMonitoring) return
++        isWakeMonitoring = false
++        wakeCallback = null
++        try {
++            if (!isRecording) audioRecord?.stop()
++        } catch (_: Exception) {}
++        Log.d(TAG, "待机语音唤醒监听已停止")
++    }
++
++    fun isWakeMonitoring(): Boolean = isWakeMonitoring
++
++    /**
+      * 停止录音
+      */
+     fun stopRecording() {
+@@ -297,6 +363,7 @@
+      * 清理资源
+      */
+     fun cleanup() {
++        stopWakeMonitor()
+         stopRecording()
+         stopStreamPlayback()
+         
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">小智AI</string>
+-    <string name="conversation_title">小智AI</string>
++    <string name="app_name">小智 · 内置形象版</string>
++    <string name="conversation_title">小智 · 内置形象版</string>
+     <string name="connecting">连接中...</string>
+     <string name="connected">已连接</string>
+     <string name="disconnected">未连接</string>
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -1,25 +1,13 @@
+ pluginManagement {
+     repositories {
+-        google {
+-            content {
+-                includeGroupByRegex("com\\.android.*")
+-                includeGroupByRegex("com\\.google.*")
+-                includeGroupByRegex("androidx.*")
+-            }
+-        }
+-        mavenCentral()
+-        gradlePluginPortal()
++        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/maven-public") }
+     }
+ }
+ dependencyResolutionManagement {
+     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+     repositories {
+-        google()
+-        mavenCentral()
+-        maven(url = "https://jitpack.io")
++        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/maven-public") }
+     }
+ }
+-
+ rootProject.name = "yuansheng"
+ include(":app")
+- 
+\ No newline at end of file
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -1,5 +1,5 @@
+ [versions]
+-agp = "8.9.2"
++agp = "8.5.2"
+ kotlin = "2.0.21"
+ coreKtx = "1.10.1"
+ junit = "4.13.2"
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -8,6 +8,8 @@
+ android {
+     namespace = "com.xiaozhi.ai"
+     compileSdk = 35
++    buildToolsVersion = "34.0.0"
++    ndkVersion = "27.0.12077973"
+ 
+     defaultConfig {
+         applicationId = "com.xiaozhi.ai"
+@@ -20,7 +22,7 @@
+         
+         // 配置NDK
+         ndk {
+-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
++            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+         }
+         
+         // 配置CMake
+@@ -42,6 +44,7 @@
+ 
+     buildTypes {
+         release {
++            signingConfig = signingConfigs.getByName("debug")
+             isMinifyEnabled = false
+             proguardFiles(
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+--- a/app/src/main/java/com/xiaozhi/ai/ui/AnimatedPortrait.kt
++++ b/app/src/main/java/com/xiaozhi/ai/ui/AnimatedPortrait.kt
+@@ -0,0 +1,399 @@
++package com.xiaozhi.ai.ui
++
++import android.graphics.ImageDecoder
++import android.graphics.drawable.AnimatedImageDrawable
++import android.widget.FrameLayout
++import android.widget.ImageView
++import android.widget.VideoView
++import androidx.compose.animation.core.*
++import androidx.compose.foundation.Canvas
++import androidx.compose.foundation.background
++import androidx.compose.foundation.gestures.awaitEachGesture
++import androidx.compose.foundation.gestures.awaitFirstDown
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.aspectRatio
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.offset
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Size
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.drawscope.Stroke
++import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.input.pointer.pointerInput
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.viewinterop.AndroidView
++import com.xiaozhi.ai.R
++import com.xiaozhi.ai.viewmodel.ConversationState
++import com.xiaozhi.ai.viewmodel.ConversationViewModel
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import java.io.File
++import kotlin.math.PI
++import kotlin.math.cos
++import kotlin.math.sin
++import kotlin.random.Random
++
++/**
++ * 动态图版形象 + 表情互动。
++ *
++ * · 说话/眨眼/呼吸由 assets 里真正的 animated WebP 循环播放，不在脸上画任何东西
++ * · 表情互动改用「表情徽章」：说话时在人物旁边弹入 emoji 圆牌，随节奏随机切换、
++ *   服务端 llm emotion 优先映射，弹簧动画进出 + 轻微摇摆，不再僵硬
++ * · 点击人物已去掉僵硬姿势帧与文字回复，只留极轻涟漪/光晕；对话功能不变
++ * · 连续对话（语音唤醒）状态与挂断提示直接显示在画面上
++ */
++private const val TAU = 6.2831853f
++private const val FRAME_RATIO = 760f / 1240f
++
++private val MoodColors = listOf(
++    Color(0xFFA08CFF), Color(0xFFFFD36E), Color(0xFFFF9EC4),
++    Color(0xFF7FA8E0), Color(0xFFB6F0C0), Color(0xFFFF8A8A)
++)
++
++/** 说话时轮换的表情池（徽章里显示，不贴在脸上，不存在对不齐问题） */
++private val EmojiPool = listOf("😊", "😉", "🥰", "😮", "🤔", "😄", "😌", "😋", "✨", "💬")
++
++/** 服务端 llm emotion 字段 → 表情徽章 */
++private fun mapEmotion(emotion: String): String? {
++    val e = emotion.lowercase()
++    return when {
++        e.contains("happy") || e.contains("joy") || e.contains("开心") || e.contains("高兴") -> "😄"
++        e.contains("love") || e.contains("affection") || e.contains("喜欢") || e.contains("爱") -> "🥰"
++        e.contains("sad") || e.contains("难过") || e.contains("伤心") -> "😢"
++        e.contains("angry") || e.contains("生气") || e.contains("愤怒") -> "😠"
++        e.contains("surpris") || e.contains("惊讶") || e.contains("shock") -> "😮"
++        e.contains("think") || e.contains("思考") || e.contains("疑惑") -> "🤔"
++        e.contains("sleep") || e.contains("困") -> "😴"
++        e.contains("wink") || e.contains("眨眼") -> "😉"
++        e.contains("neutral") || e.contains("平静") -> "😊"
++        else -> null
++    }
++}
++
++/** 播放 assets 下的 animated WebP（全彩透明、循环），由系统 ImageDecoder 驱动 */
++@Composable
++private fun WebpAnimation(asset: String, modifier: Modifier = Modifier) {
++    val context = LocalContext.current
++    AndroidView(
++        factory = { ctx ->
++            ImageView(ctx).apply {
++                scaleType = ImageView.ScaleType.FIT_CENTER
++                clipToOutline = false
++            }
++        },
++        update = { iv ->
++            if (iv.getTag(R.id.portrait_asset_tag) != asset) {
++                try {
++                    val src = ImageDecoder.createSource(context.assets, asset)
++                    val dr = ImageDecoder.decodeDrawable(src)
++                    iv.setImageDrawable(dr)
++                    (dr as? AnimatedImageDrawable)?.start()
++                    iv.setTag(R.id.portrait_asset_tag, asset)
++                } catch (_: Throwable) {
++                    iv.setImageResource(R.drawable.anim_idle)
++                }
++            }
++        },
++        modifier = modifier
++    )
++}
++
++/** 播放用户导入的 GIF / animated WebP / MP4 循环动画（说话时切成说话素材） */
++@Composable
++private fun MotionPlayer(src: MotionAssets.Source, modifier: Modifier = Modifier) {
++    if (src.video) {
++        AndroidView(
++            factory = { ctx ->
++                VideoView(ctx).apply {
++                    layoutParams = FrameLayout.LayoutParams(
++                        FrameLayout.LayoutParams.MATCH_PARENT,
++                        FrameLayout.LayoutParams.MATCH_PARENT)
++                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
++                    setVideoPath(src.path)
++                    setOnPreparedListener { mp -> mp.isLooping = true; start() }
++                    setOnErrorListener { _, _, _ -> true }
++                    tag = src.path
++                }
++            },
++            update = { vv ->
++                if (vv.tag != src.path) {
++                    vv.tag = src.path
++                    vv.setVideoPath(src.path)
++                }
++            },
++            modifier = modifier
++        )
++    } else {
++        AndroidView(
++            factory = { ctx ->
++                ImageView(ctx).apply {
++                    scaleType = ImageView.ScaleType.FIT_CENTER
++                    clipToOutline = false
++                }
++            },
++            update = { iv ->
++                if (iv.getTag(R.id.portrait_asset_tag) != src.path) {
++                    try {
++                        val dr = ImageDecoder.decodeDrawable(ImageDecoder.createSource(File(src.path)))
++                        iv.setImageDrawable(dr)
++                        (dr as? AnimatedImageDrawable)?.start()
++                        iv.setTag(R.id.portrait_asset_tag, src.path)
++                    } catch (_: Throwable) {
++                        iv.setImageResource(R.drawable.anim_idle)
++                    }
++                }
++            },
++            modifier = modifier
++        )
++    }
++}
++
++@Composable
++fun AnimatedPortrait(
++    state: ConversationState,
++    isConnected: Boolean,
++    viewModel: ConversationViewModel,
++    modifier: Modifier = Modifier
++) {
++    val scope = rememberCoroutineScope()
++    val infinite = rememberInfiniteTransition(label = "portrait")
++    val emotion by viewModel.emotion.collectAsState()
++    val autoMode by viewModel.autoMode.collectAsState()
++    val standby by viewModel.standby.collectAsState()
++    val motionVersion by viewModel.motionVersion.collectAsState()
++    val context = LocalContext.current
++
++    val talk by infinite.animateFloat(0f, 1f,
++        infiniteRepeatable(tween(260, easing = LinearEasing), RepeatMode.Reverse), label = "talk")
++    val halo by infinite.animateFloat(0f, 1f,
++        infiniteRepeatable(tween(1700, easing = LinearEasing), RepeatMode.Reverse), label = "halo")
++    val phase by infinite.animateFloat(0f, 1f,
++        infiniteRepeatable(tween(9000, easing = LinearEasing)), label = "phase")
++    val sway by infinite.animateFloat(0f, 1f,
++        infiniteRepeatable(tween(4200, easing = LinearEasing), RepeatMode.Reverse), label = "sway")
++
++    var mood by remember { mutableStateOf(0) }
++    var ripple by remember { mutableStateOf(Offset.Zero) }
++    var rippleOn by remember { mutableStateOf(false) }
++    var pressed by remember { mutableStateOf(false) }
++    var holdJob by remember { mutableStateOf<Job?>(null) }
++    var startedHold by remember { mutableStateOf(false) }
++
++    val moodColor = MoodColors[mood]
++    val speaking = state == ConversationState.SPEAKING
++    val listening = state == ConversationState.LISTENING
++
++    // 动态图：说话用律动更明显的那一段，其余用待机段（内含呼吸/眨眼脉冲）
++    val asset = if (speaking) "portrait_talk.webp" else "portrait_idle.webp"
++    // 用户导入的 GIF/WebP/MP4 优先：说话时播「说话动画」，待机播「待机动画」
++    val motionSrc = remember(motionVersion, speaking) {
++        MotionAssets.resolveFor(context, speaking)
++    }
++
++    // ===== 表情互动徽章：说话期间弹性弹入、轮换表情、随节奏轻微摇摆 =====
++    var faceEmoji by remember { mutableStateOf("😊") }
++    val facePop = remember { Animatable(0f) }
++    LaunchedEffect(speaking, emotion) {
++        if (speaking) {
++            var i = 0
++            while (true) {
++                val mapped = mapEmotion(emotion)
++                faceEmoji = if (mapped != null && i % 2 == 0) mapped else EmojiPool.random()
++                facePop.snapTo(0.35f)
++                facePop.animateTo(1f, spring(
++                    dampingRatio = Spring.DampingRatioMediumBouncy,
++                    stiffness = Spring.StiffnessLow))
++                delay(1400L + Random.nextLong(0, 900))
++                i++
++            }
++        } else {
++            facePop.animateTo(0f, tween(220))
++        }
++    }
++
++    // 随机眨眼节奏的柔光扫过（不贴合脸部，不做任何五官绘制）
++    var blinkSweep by remember { mutableStateOf(0f) }
++    LaunchedEffect(Unit) {
++        while (true) {
++            delay(Random.nextLong(2600, 5200))
++            blinkSweep = 1f
++            delay(150)
++            blinkSweep = 0f
++        }
++    }
++
++    /** 点击只给极轻的涟漪与光晕反馈：不再切姿势帧、不再弹文字回复 */
++    fun lightReact(x: Float, y: Float) {
++        ripple = Offset(x, y)
++        rippleOn = true
++        scope.launch { delay(420); rippleOn = false }
++        mood = (mood + 1) % MoodColors.size
++    }
++
++    Box(modifier = modifier, contentAlignment = Alignment.Center) {
++        Box(
++            modifier = Modifier
++                .fillMaxWidth()
++                .aspectRatio(FRAME_RATIO)
++                .graphicsLayer {
++                    this.rotationZ = (sway - 0.5f) * 0.45f
++                }
++                .pointerInput(isConnected, state, autoMode) {
++                    awaitEachGesture {
++                        val down = awaitFirstDown()
++                        val relX = down.position.x / size.width
++                        val relY = down.position.y / size.height
++                        pressed = true
++                        startedHold = false
++                        holdJob = scope.launch {
++                            delay(180)
++                            if (pressed) {
++                                startedHold = true
++                                if (isConnected) viewModel.startListening()
++                            }
++                        }
++                        do { val ev = awaitPointerEvent() } while (ev.changes.any { it.pressed })
++                        pressed = false
++                        holdJob?.cancel()
++                        if (startedHold) {
++                            if (isConnected) viewModel.stopListening()
++                        } else {
++                            lightReact(relX, relY)
++                            if (isConnected) {
++                                if (state == ConversationState.LISTENING) viewModel.stopListening()
++                                else if (state == ConversationState.IDLE && !autoMode) viewModel.startAutoConversation()
++                                else if (autoMode) viewModel.hangUp("portrait_hangup")
++                            }
++                        }
++                    }
++                }
++        ) {
++            // 背景光效层（绝不绘制五官）
++            Canvas(modifier = Modifier.fillMaxSize()) {
++                val w = size.width; val h = size.height
++                val cx = w * 0.5f; val cy = h * 0.46f
++                val r = w * (0.58f + 0.05f * halo)
++                drawCircle(
++                    brush = Brush.radialGradient(
++                        colors = listOf(moodColor.copy(alpha = 0.22f + 0.10f * halo),
++                            moodColor.copy(alpha = 0f)),
++                        center = Offset(cx, cy), radius = r),
++                    radius = r, center = Offset(cx, cy))
++                for (i in 0..9) {
++                    val a = phase * TAU + i * TAU / 10f
++                    val rr = w * (0.40f + 0.035f * sin(a * 3f + phase * 6f))
++                    val px = cx + rr * cos(a) * 1.05f
++                    val py = cy + rr * sin(a) * 1.35f
++                    val alpha = (0.25f + 0.35f * sin(phase * 8f + i)).coerceIn(0.05f, 0.6f)
++                    drawCircle(color = moodColor.copy(alpha = alpha),
++                        radius = w * (0.006f + 0.004f * sin(phase * 9f + i)),
++                        center = Offset(px, py))
++                }
++                if (rippleOn) {
++                    drawCircle(color = moodColor.copy(alpha = 0.35f),
++                        radius = w * (0.05f + 0.16f * halo),
++                        center = Offset(ripple.x * w, ripple.y * h),
++                        style = Stroke(width = 2.5f))
++                }
++                // 眨眼节奏柔光（横向扫过的一条软光带，不贴合脸部）
++                if (blinkSweep > 0.01f) {
++                    val y = h * (0.10f + 0.10f * (1f - blinkSweep))
++                    drawRect(
++                        brush = Brush.verticalGradient(
++                            colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.16f * blinkSweep),
++                                Color.Transparent),
++                            startY = y - h * 0.03f, endY = y + h * 0.03f),
++                        topLeft = Offset(0f, y - h * 0.03f),
++                        size = Size(w, h * 0.06f))
++                }
++                // 语音波形：画在形象下方，不遮挡脸
++                if (speaking) {
++                    val baseY = h * 0.90f
++                    for (i in 0..15) {
++                        val amp = h * (0.006f + 0.020f * kotlin.math.abs(
++                            sin(phase * 18f * PI.toFloat() + i * 0.7f + talk * 5f)))
++                        val x = w * (0.28f + i * 0.029f)
++                        drawLine(color = moodColor.copy(alpha = 0.8f),
++                            start = Offset(x, baseY - amp), end = Offset(x, baseY + amp),
++                            strokeWidth = 3f)
++                    }
++                }
++            }
++
++            // 主形象：优先播放导入的 GIF/WebP/MP4；否则播放内置说话/待机动态图
++            if (motionSrc != null) {
++                MotionPlayer(src = motionSrc, modifier = Modifier.fillMaxSize())
++            } else {
++                WebpAnimation(asset = asset, modifier = Modifier.fillMaxSize())
++            }
++        }
++
++        // 表情互动徽章：说话时弹在人物右侧，弹簧 + 摇摆 + 轮换（不触碰脸部）
++        if (facePop.value > 0.01f) {
++            Box(
++                modifier = Modifier
++                    .align(Alignment.CenterEnd)
++                    .offset(x = (-4).dp, y = (-96).dp)
++                    .graphicsLayer {
++                        val p = facePop.value
++                        this.scaleX = p
++                        this.scaleY = p
++                        this.rotationZ = 7f * sin(phase * 7f)
++                        this.translationY = -6f * sin(phase * 11f)
++                        this.alpha = p
++                    }
++                    .size(62.dp)
++                    .background(Color.White.copy(alpha = 0.92f), CircleShape),
++                contentAlignment = Alignment.Center
++            ) {
++                Text(text = faceEmoji, fontSize = 30.sp, textAlign = TextAlign.Center)
++            }
++        }
++
++        // 待机状态提示：语音唤醒监听开着
++        if (standby) {
++            Text(
++                text = "待机 · 语音唤醒中，说句话自动开始",
++                color = Color(0xFF7B68C8), fontSize = 12.sp,
++                modifier = Modifier.align(Alignment.BottomCenter).offset(y = (-6).dp)
++                    .padding(horizontal = 10.dp, vertical = 4.dp)
++                    .background(Color.White.copy(alpha = 0.78f), CircleShape)
++                    .padding(horizontal = 10.dp, vertical = 3.dp)
++            )
++        }
++
++        // 连续对话状态提示：语音唤醒开着时明确告诉用户怎么挂断
++        if (autoMode && !standby) {
++            Text(
++                text = "连续对话中 · 说「挂断」或点红键结束",
++                color = Color(0xFF8A7BC8), fontSize = 12.sp,
++                modifier = Modifier.align(Alignment.BottomCenter).offset(y = (-6).dp)
++                    .padding(horizontal = 10.dp, vertical = 4.dp)
++                    .background(Color.White.copy(alpha = 0.72f), CircleShape)
++                    .padding(horizontal = 10.dp, vertical = 3.dp)
++            )
++        }
++
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/ui/PhoneControlPanel.kt
++++ b/app/src/main/java/com/xiaozhi/ai/ui/PhoneControlPanel.kt
+@@ -0,0 +1,162 @@
++package com.xiaozhi.ai.ui
++
++import android.Manifest
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.material3.Button
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Slider
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.window.Dialog
++import com.xiaozhi.ai.control.PhoneController
++import com.xiaozhi.ai.control.VoiceVolumeParser
++import com.xiaozhi.ai.viewmodel.ConversationViewModel
++
++/**
++ * 本地「手机控制」面板：不连服务端也能直接测试音量、应用列表、打开应用、打电话，
++ * 避免以前"没连服务就没反应"的困惑。服务端下发的 MCP 调用走 McpHandler 到同一套能力。
++ */
++@Composable
++fun PhoneControlDialog(viewModel: ConversationViewModel, onDismiss: () -> Unit) {
++    val context = LocalContext.current
++    val controller = viewModel.phone()
++    var result by remember { mutableStateOf("点任意一项即可测试；这些能力服务端也能通过 MCP 调用") }
++    var volume by remember { mutableStateOf(controller.getVolumePercent()) }
++    var apps by remember { mutableStateOf<List<PhoneController.AppInfo>>(emptyList()) }
++    var number by remember { mutableStateOf("") }
++    var voiceCmd by remember { mutableStateOf("把音量调到50") }
++    var showApps by remember { mutableStateOf(false) }
++
++    val callPerm = rememberLauncherForActivityResult(
++        ActivityResultContracts.RequestPermission()
++    ) { granted ->
++        result = if (granted) "已获得拨打权限，再点一次「直接呼叫」" else "未获得拨打权限，可用「打开拨号盘」"
++    }
++
++    Dialog(onDismissRequest = onDismiss) {
++        Surface(
++            shape = MaterialTheme.shapes.large,
++            color = MaterialTheme.colorScheme.surface,
++            tonalElevation = 6.dp,
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(18.dp)) {
++                Text("手机控制", fontSize = 20.sp, fontWeight = FontWeight.Bold)
++                Spacer(Modifier.height(6.dp))
++                Text(result, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary,
++                    modifier = Modifier.fillMaxWidth())
++                Spacer(Modifier.height(12.dp))
++
++                // 1. 音量
++                Text("① 设置音量：当前 $volume%", fontSize = 15.sp, fontWeight = FontWeight.Medium)
++                Slider(
++                    value = volume.toFloat(),
++                    onValueChange = { volume = it.toInt() },
++                    onValueChangeFinished = { result = controller.setVolumePercent(volume); volume = controller.getVolumePercent() },
++                    valueRange = 0f..100f,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    Button(onClick = {
++                        result = controller.adjustVolume(-10); volume = controller.getVolumePercent()
++                    }) { Text("-10") }
++                    Button(onClick = {
++                        result = controller.adjustVolume(10); volume = controller.getVolumePercent()
++                    }) { Text("+10") }
++                    TextButton(onClick = {
++                        volume = controller.getVolumePercent(); result = "读取到当前音量 $volume%"
++                    }) { Text("读取") }
++                }
++                Spacer(Modifier.height(10.dp))
++
++                // 2. 应用列表与打开
++                Text("② 读取手机软件 / 打开软件", fontSize = 15.sp, fontWeight = FontWeight.Medium)
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    Button(onClick = {
++                        apps = controller.listApps(300); showApps = true
++                        result = "读取到 ${apps.size} 个可启动应用，点条目可直接打开"
++                    }) { Text("读取软件") }
++                    TextButton(onClick = { showApps = !showApps }) { Text(if (showApps) "收起" else "展开") }
++                }
++                if (showApps) {
++                    LazyColumn(modifier = Modifier.height(200.dp).fillMaxWidth()) {
++                        items(apps) { app ->
++                            Column(modifier = Modifier
++                                .fillMaxWidth()
++                                .clickable { result = controller.openApp(app.packageName) }
++                                .padding(vertical = 6.dp, horizontal = 4.dp)) {
++                                Text(app.label, fontSize = 14.sp)
++                                Text(app.packageName, fontSize = 11.sp,
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
++                            }
++                        }
++                    }
++                }
++                Spacer(Modifier.height(10.dp))
++
++                // 3. 打电话
++                Text("③ 打电话", fontSize = 15.sp, fontWeight = FontWeight.Medium)
++                OutlinedTextField(
++                    value = number, onValueChange = { number = it },
++                    label = { Text("电话号码") }, singleLine = true,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    Button(onClick = { result = controller.dial(number) }) { Text("打开拨号盘") }
++                    Button(onClick = {
++                        if (androidx.core.content.ContextCompat.checkSelfPermission(
++                                context, Manifest.permission.CALL_PHONE
++                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
++                        ) result = controller.makeCall(number)
++                        else callPerm.launch(Manifest.permission.CALL_PHONE)
++                    }) { Text("直接呼叫") }
++                }
++                Spacer(Modifier.height(10.dp))
++
++                // ④ 离线验证「语音指令 → 音量」链路，不连服务也能自证修复是否生效
++                Text("④ 测试语音音量指令（无需连服务）", fontSize = 15.sp, fontWeight = FontWeight.Medium)
++                OutlinedTextField(
++                    value = voiceCmd, onValueChange = { voiceCmd = it },
++                    label = { Text("说一句话，如：把音量调到50") }, singleLine = true,
++                    modifier = Modifier.fillMaxWidth()
++                )
++                Button(onClick = {
++                    result = when (val v = VoiceVolumeParser.parse(voiceCmd)) {
++                        is VoiceVolumeParser.Intent.Absolute -> controller.setVolumePercent(v.value)
++                        is VoiceVolumeParser.Intent.Relative -> controller.adjustVolume(v.delta)
++                        VoiceVolumeParser.Intent.Query -> "当前媒体音量：${controller.getVolumePercent()}%"
++                        VoiceVolumeParser.Intent.None -> "未识别为音量指令，会交给服务端处理"
++                    }
++                    volume = controller.getVolumePercent()
++                }) { Text("执行这句") }
++
++                Spacer(Modifier.height(8.dp))
++                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("关闭") }
++            }
++        }
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/ui/MotionAssets.kt
++++ b/app/src/main/java/com/xiaozhi/ai/ui/MotionAssets.kt
+@@ -0,0 +1,93 @@
++package com.xiaozhi.ai.ui
++
++import android.content.Context
++import android.net.Uri
++import android.provider.OpenableColumns
++import java.io.File
++
++/**
++ * 形象动画素材管理。
++ *
++ * 支持用户直接给 GIF / animated WebP / MP4：
++ * 通过系统文件选择器（SAF，不需要"所有文件访问权限"）导入，
++ * 复制到 App 私有目录的固定文件名，说话/待机各一个槽位。
++ * 有自定义素材时优先播放它，没有则回退内置 animated WebP。
++ */
++object MotionAssets {
++    const val SLOT_IDLE = "motion_idle"
++    const val SLOT_TALK = "motion_talk"
++
++    private val EXTS = listOf("gif", "webp", "mp4")
++
++    data class Source(val path: String, val video: Boolean, val name: String)
++
++    private fun file(context: Context, slot: String, ext: String) =
++        File(context.filesDir, "$slot.$ext")
++
++    /** 找某个槽位已导入的素材 */
++    fun resolve(context: Context, slot: String): Source? {
++        for (ext in EXTS) {
++            val f = file(context, slot, ext)
++            if (f.exists() && f.length() > 0) {
++                return Source(f.absolutePath, ext == "mp4", "$slot.$ext")
++            }
++        }
++        return null
++    }
++
++    /** 说话时优先 talk 槽，待机优先 idle 槽；只导入一个时两边都能用 */
++    fun resolveFor(context: Context, speaking: Boolean): Source? {
++        val primary = if (speaking) SLOT_TALK else SLOT_IDLE
++        val fallback = if (speaking) SLOT_IDLE else SLOT_TALK
++        return resolve(context, primary) ?: resolve(context, fallback)
++    }
++
++    private fun displayName(context: Context, uri: Uri): String {
++        return try {
++            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
++                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
++                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else ""
++            }.orEmpty()
++        } catch (_: Exception) { "" }
++    }
++
++    private fun extOf(context: Context, uri: Uri): String {
++        val name = displayName(context, uri).lowercase()
++        for (e in EXTS) if (name.endsWith(".$e")) return e
++        val mime = try { context.contentResolver.getType(uri).orEmpty() } catch (_: Exception) { "" }
++        return when {
++            mime.contains("gif") -> "gif"
++            mime.contains("webp") -> "webp"
++            mime.contains("mp4") || mime.startsWith("video/") -> "mp4"
++            else -> "gif"
++        }
++    }
++
++    /** 用 SAF 把选中的文件复制进私有目录；返回文件名或 null */
++    fun import(context: Context, uri: Uri, slot: String): String? {
++        return try {
++            val ext = extOf(context, uri)
++            // 清掉该槽位的其它扩展名文件，避免残留旧素材抢先命中
++            for (e in EXTS) {
++                val f = file(context, slot, e)
++                if (e != ext && f.exists()) f.delete()
++            }
++            val target = file(context, slot, ext)
++            context.contentResolver.openInputStream(uri)?.use { input ->
++                target.outputStream().use { out -> input.copyTo(out) }
++            } ?: return null
++            if (target.length() <= 0) return null
++            "$slot.$ext (${target.length() / 1024}KB)"
++        } catch (e: Exception) { null }
++    }
++
++    /** 恢复内置动态图：删除两个槽位的自定义素材 */
++    fun clear(context: Context) {
++        for (slot in listOf(SLOT_IDLE, SLOT_TALK)) {
++            for (e in EXTS) {
++                val f = file(context, slot, e)
++                if (f.exists()) f.delete()
++            }
++        }
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/ui/MotionDialog.kt
++++ b/app/src/main/java/com/xiaozhi/ai/ui/MotionDialog.kt
+@@ -0,0 +1,111 @@
++package com.xiaozhi.ai.ui
++
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.material3.Button
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.window.Dialog
++import com.xiaozhi.ai.viewmodel.ConversationViewModel
++
++/**
++ * 「形象动画」对话框：直接导入 GIF / animated WebP / MP4 作为待机或说话动画。
++ * 无需"所有文件访问权限"，用系统文件选择器选完即复制到 App 私有目录。
++ */
++@Composable
++fun MotionDialog(viewModel: ConversationViewModel, onDismiss: () -> Unit) {
++    val context = LocalContext.current
++    var version by remember { mutableIntStateOf(0) }
++    var status by remember { mutableStateOf("也可以把视频/GIF 发给我，直接编译进 APK 当默认素材") }
++
++    fun refresh() {
++        version++
++        viewModel.bumpMotion()
++    }
++
++    val importTalk = rememberLauncherForActivityResult(
++        ActivityResultContracts.OpenDocument()
++    ) { uri ->
++        if (uri != null) {
++            val name = MotionAssets.import(context, uri, MotionAssets.SLOT_TALK)
++            status = if (name != null) "已导入说话动画：$name" else "导入失败，换一个 GIF / WebP / MP4 试试"
++            refresh()
++        }
++    }
++    val importIdle = rememberLauncherForActivityResult(
++        ActivityResultContracts.OpenDocument()
++    ) { uri ->
++        if (uri != null) {
++            val name = MotionAssets.import(context, uri, MotionAssets.SLOT_IDLE)
++            status = if (name != null) "已导入待机动画：$name" else "导入失败，换一个 GIF / WebP / MP4 试试"
++            refresh()
++        }
++    }
++    val mime = arrayOf("image/gif", "image/webp", "video/mp4", "video/*", "image/*")
++
++    // version 变化时重新读取当前素材（无副作用读取，放在组合期）
++    val idleName = remember(version) { MotionAssets.resolve(context, MotionAssets.SLOT_IDLE)?.name }
++    val talkName = remember(version) { MotionAssets.resolve(context, MotionAssets.SLOT_TALK)?.name }
++
++    Dialog(onDismissRequest = onDismiss) {
++        Surface(
++            shape = MaterialTheme.shapes.large,
++            color = MaterialTheme.colorScheme.surface,
++            tonalElevation = 6.dp,
++            modifier = Modifier.fillMaxWidth()
++        ) {
++            Column(modifier = Modifier.padding(18.dp)) {
++                Text("形象动画", fontSize = 20.sp, fontWeight = FontWeight.Bold)
++                Spacer(Modifier.height(6.dp))
++                Text(status, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
++                Spacer(Modifier.height(14.dp))
++
++                Text("待机动画：${idleName ?: "内置动态图"}", fontSize = 15.sp)
++                Text("说话动画：${talkName ?: "内置动态图（只导入一个时两段共用）"}", fontSize = 15.sp)
++                Spacer(Modifier.height(12.dp))
++
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    Button(onClick = { importIdle.launch(mime) }) { Text("导入待机") }
++                    Button(onClick = { importTalk.launch(mime) }) { Text("导入说话") }
++                }
++                Spacer(Modifier.height(8.dp))
++                OutlinedButton(onClick = {
++                    MotionAssets.clear(context)
++                    status = "已恢复内置动态图"
++                    refresh()
++                }) { Text("恢复内置动态图") }
++                Spacer(Modifier.height(10.dp))
++                Text(
++                    "支持 GIF / animated WebP（可透明背景，推荐）或 MP4 视频；" +
++                        "说话时自动播放「说话动画」，待机/挂断后播放「待机动画」，均循环播放。" +
++                        "导入走系统文件选择器，不需要所有文件访问权限。",
++                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
++                )
++                Spacer(Modifier.height(8.dp))
++                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("关闭") }
++            }
++        }
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/control/PhoneController.kt
++++ b/app/src/main/java/com/xiaozhi/ai/control/PhoneController.kt
+@@ -0,0 +1,152 @@
++package com.xiaozhi.ai.control
++
++import android.Manifest
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.media.AudioManager
++import android.net.Uri
++import android.os.Build
++import androidx.core.content.ContextCompat
++import com.google.gson.JsonObject
++
++/**
++ * 手机控制能力集合：音量、已装应用、打开应用、拨打电话。
++ * 既供 MCP 工具调用（服务端/IoT 下发），也供本地「手机控制」面板直接测试。
++ */
++class PhoneController(private val context: Context) {
++
++    data class AppInfo(val label: String, val packageName: String)
++
++    private val audio: AudioManager =
++        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
++    private val pm: PackageManager = context.packageManager
++
++    /** 媒体音量，归一化为 0~100（与小智官方 set_volume 工具口径一致） */
++    fun getVolumePercent(): Int {
++        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
++        val cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
++        return (cur * 100 / max).coerceIn(0, 100)
++    }
++
++    fun setVolumePercent(percent: Int): String {
++        val p = percent.coerceIn(0, 100)
++        return try {
++            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
++            val target = (p * max / 100).coerceIn(0, max)
++            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
++            // 回读实际值：区分「代码没跑」和「跑了但被系统拒绝」
++            val actual = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
++            if (actual != target) {
++                // 部分 ROM 对 setStreamVolume 有限制，改用增量调节兜底
++                val delta = target - actual
++                val direction = if (delta > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
++                repeat(kotlin.math.abs(delta)) {
++                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
++                }
++            }
++            val now = getVolumePercent()
++            if (now == p || kotlin.math.abs(now - p) <= 100 / max + 1) {
++                "音量已设置为 $now%（目标 $p%）"
++            } else {
++                "音量设置被系统拒绝：当前仍为 $now%（目标 $p%）。请检查勿扰模式/省电策略/Android 15 媒体音量限制"
++            }
++        } catch (e: SecurityException) {
++            "设置音量失败：系统勿扰模式或策略限制（${e.message}）"
++        } catch (e: Exception) {
++            "设置音量失败：${e.message}"
++        }
++    }
++
++    fun adjustVolume(deltaPercent: Int): String =
++        setVolumePercent(getVolumePercent() + deltaPercent)
++
++    /** 读取手机上可启动的应用（名称 + 包名），按名称排序 */
++    fun listApps(limit: Int = 300): List<AppInfo> {
++        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
++        val resolves = pm.queryIntentActivities(intent, 0)
++        val self = context.packageName
++        return resolves.mapNotNull { ri ->
++            try {
++                val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty()
++                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
++                if (pkg == self || label.isEmpty()) null else AppInfo(label, pkg)
++            } catch (_: Exception) { null }
++        }.distinctBy { it.packageName }.sortedBy { it.label }.take(limit.coerceIn(1, 500))
++    }
++
++    fun appsText(limit: Int = 60): String {
++        val apps = listApps(500)
++        if (apps.isEmpty()) return "未读取到应用列表（检查 QUERY_ALL_PACKAGES 权限）"
++        val shown = apps.take(limit)
++        val sb = StringBuilder("共 ${apps.size} 个可启动应用，列出前 ${shown.size} 个：\n")
++        shown.forEach { sb.append("${it.label} (${it.packageName})\n") }
++        return sb.toString().trim()
++    }
++
++    /** 按名称（模糊）或包名打开应用 */
++    fun openApp(query: String): String {
++        val q = query.trim()
++        if (q.isEmpty()) return "打开应用失败：缺少应用名称或包名"
++        val apps = listApps(500)
++        val hit = apps.firstOrNull { it.packageName.equals(q, ignoreCase = true) }
++            ?: apps.firstOrNull { it.label.equals(q, ignoreCase = true) }
++            ?: apps.firstOrNull { it.label.contains(q, ignoreCase = true) || it.packageName.contains(q, ignoreCase = true) }
++        val pkg = hit?.packageName ?: q
++        val launch = pm.getLaunchIntentForPackage(pkg)
++            ?: return "打开应用失败：找不到「$q」的可启动入口"
++        return try {
++            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
++            context.startActivity(launch)
++            "已打开应用：${hit?.label ?: pkg}"
++        } catch (e: Exception) {
++            "打开应用失败：${e.message}"
++        }
++    }
++
++    private fun hasCallPermission(): Boolean =
++        ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
++            PackageManager.PERMISSION_GRANTED
++
++    private fun cleanNumber(raw: String): String =
++        raw.trim().replace(Regex("[\\s\\-()（）]"), "")
++
++    /** 打开系统拨号盘（无需 CALL_PHONE 权限） */
++    fun dial(number: String): String {
++        val n = cleanNumber(number)
++        if (n.isEmpty()) return "拨号失败：号码为空"
++        return try {
++            val i = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$n"))
++            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            context.startActivity(i)
++            "已打开拨号盘：$n（需手动按拨打）"
++        } catch (e: Exception) {
++            "打开拨号盘失败：${e.message}"
++        }
++    }
++
++    /** 直接拨打电话；无 CALL_PHONE 权限时自动降级为打开拨号盘 */
++    fun makeCall(number: String): String {
++        val n = cleanNumber(number)
++        if (n.isEmpty()) return "打电话失败：号码为空"
++        if (!hasCallPermission()) return "未授予 CALL_PHONE 权限，已改为打开拨号盘：${dial(n)}"
++        return try {
++            val i = Intent(Intent.ACTION_CALL, Uri.parse("tel:$n"))
++            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            context.startActivity(i)
++            "正在呼叫：$n"
++        } catch (e: SecurityException) {
++            "直接呼叫被系统拒绝（${e.message}），${dial(n)}"
++        } catch (e: Exception) {
++            "打电话失败：${e.message}，${dial(n)}"
++        }
++    }
++
++    fun deviceStatus(): JsonObject = JsonObject().apply {
++        addProperty("volume", getVolumePercent())
++        addProperty("app_count", listApps(500).size)
++        addProperty("call_permission", hasCallPermission())
++        addProperty("android_sdk", Build.VERSION.SDK_INT)
++        addProperty("client", "xiaozhi-android-portrait")
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/control/McpHandler.kt
++++ b/app/src/main/java/com/xiaozhi/ai/control/McpHandler.kt
+@@ -0,0 +1,305 @@
++package com.xiaozhi.ai.control
++
++import android.util.Log
++import com.google.gson.Gson
++import com.google.gson.JsonArray
++import com.google.gson.JsonElement
++import com.google.gson.JsonObject
++
++/**
++ * 小智 MCP / IoT 协议处理。
++ *
++ * 设备（本 App）是 MCP server，服务端是 client。外层消息为
++ * {"type":"mcp","session_id":...,"payload":{ JSON-RPC 2.0 }}，
++ * 回包同样用 type=mcp 包裹 payload。支持 legacy 流程 initialize → tools/list → tools/call，
++ * 也兼容新版网关先发 server/discover（回 -32601 让其降级到 legacy）。
++ * 同时兼容旧 type=iot 的 commands 指令。
++ *
++ * 参考：xiaozhi-esp32 docs/mcp-protocol.md、docs/mcp-usage.md
++ */
++class McpHandler(
++    private val controller: PhoneController,
++    private val send: (String) -> Unit,
++    private val onEvent: (String) -> Unit = {},
++    /** 本机已按语音指令调过音量时返回 true，避免服务端重复下发导致调两次 */
++    private val suppressVolume: () -> Boolean = { false }
++) {
++    companion object { private const val TAG = "McpHandler" }
++
++    private val gson = Gson()
++
++    /** 工具目录（与小智官方 self.* 命名习惯一致，便于服务端 LLM 直接选用） */
++    private fun toolCatalog(): JsonArray = JsonArray().apply {
++        add(tool("self.audio_speaker.set_volume",
++            "Set the media volume of the Android phone (0-100).",
++            props(propInt("volume", "Target volume percentage, 0-100", 0, 100)),
++            listOf("volume")))
++        add(tool("self.get_device_status",
++            "Get current phone status: media volume, installed app count, call permission.",
++            JsonObject(), emptyList()))
++        add(tool("self.phone.get_installed_apps",
++            "List apps installed on the phone that can be launched (name and package name).",
++            props(propInt("limit", "Max number of apps to return, 1-200", 1, 200)),
++            emptyList()))
++        add(tool("self.phone.open_app",
++            "Open/launch an app on the phone by its display name or package name.",
++            props(propStr("app", "App display name (fuzzy match OK) or package name")),
++            listOf("app")))
++        add(tool("self.phone.make_call",
++            "Make a phone call to the given number. Falls back to opening the dialer if CALL_PHONE permission is missing.",
++            props(propStr("number", "Phone number to call")),
++            listOf("number")))
++        add(tool("self.phone.dial",
++            "Open the system dialer with a number (does not place the call automatically).",
++            props(propStr("number", "Phone number to dial")),
++            listOf("number")))
++    }
++
++    private fun tool(name: String, desc: String, properties: JsonObject, required: List<String>): JsonObject =
++        JsonObject().apply {
++            addProperty("name", name)
++            addProperty("description", desc)
++            add("inputSchema", JsonObject().apply {
++                addProperty("type", "object")
++                add("properties", properties)
++                add("required", JsonArray().apply { required.forEach { add(it) } })
++            })
++        }
++    private fun props(vararg pairs: Pair<String, JsonObject>): JsonObject = JsonObject().apply {
++        pairs.forEach { add(it.first, it.second) }
++    }
++    private fun propInt(name: String, desc: String, min: Int, max: Int): Pair<String, JsonObject> =
++        name to JsonObject().apply {
++            addProperty("type", "integer"); addProperty("description", desc)
++            addProperty("minimum", min); addProperty("maximum", max)
++        }
++    private fun propStr(name: String, desc: String): Pair<String, JsonObject> =
++        name to JsonObject().apply { addProperty("type", "string"); addProperty("description", desc) }
++
++    /** 入口：处理一条 WebSocket 文本消息，返回是否需要发送响应（由 send 回调发出） */
++    fun handle(text: String) {
++        try {
++            val outer = gson.fromJson(text, JsonObject::class.java) ?: return
++            val type = outer.get("type")?.asString
++            when (type) {
++                "mcp" -> handleMcp(outer)
++                "iot" -> handleIot(outer)
++                null -> {
++                    // 兼容个别服务端直接发内层 JSON-RPC（无外层 type）
++                    if (outer.has("method")) handleMcp(JsonObject().apply {
++                        addProperty("type", "mcp"); add("payload", outer)
++                    })
++                }
++            }
++        } catch (e: Exception) {
++            Log.e(TAG, "处理 MCP/IoT 消息失败: ${e.message}", e)
++        }
++    }
++
++    private fun handleMcp(outer: JsonObject) {
++        val payload = outer.getAsJsonObject("payload") ?: return
++        val method = payload.get("method")?.asString ?: return
++        val id = payload.get("id")
++        Log.d(TAG, "MCP method=$method id=$id")
++
++        val reply = when (method) {
++            "initialize" -> result(id, JsonObject().apply {
++                addProperty("protocolVersion", "2024-11-05")
++                add("capabilities", JsonObject().apply {
++                    add("tools", JsonObject().apply { addProperty("listChanged", false) })
++                })
++                add("serverInfo", JsonObject().apply {
++                    addProperty("name", "xiaozhi-android-portrait")
++                    addProperty("version", "1.0.0")
++                })
++            })
++            "notifications/initialized" -> null
++            "tools/list" -> {
++                val r = JsonObject().apply { add("tools", toolCatalog()) }
++                // 新版网关带 _meta 时补上 modern 元数据字段（legacy 会忽略）
++                if (payload.getAsJsonObject("params")?.has("_meta") == true ||
++                    payload.getAsJsonObject("params")?.get("withUserTools") != null) {
++                    r.addProperty("resultType", "complete")
++                    r.addProperty("ttlMs", 60000)
++                    r.addProperty("cacheScope", "private")
++                }
++                result(id, r)
++            }
++            "tools/call" -> {
++                val params = payload.getAsJsonObject("params")
++                val name = params?.get("name")?.asString.orEmpty()
++                val args = params?.getAsJsonObject("arguments") ?: JsonObject()
++                val (out, isError) = executeTool(name, args)
++                onEvent("工具调用 $name → ${out.take(80)}")
++                result(id, JsonObject().apply {
++                    add("content", JsonArray().apply {
++                        add(JsonObject().apply { addProperty("type", "text"); addProperty("text", out) })
++                    })
++                    addProperty("isError", isError)
++                })
++            }
++            "server/discover" -> error(id, -32601, "Method not found (legacy MCP device)")
++            else -> error(id, -32601, "Method not found: $method")
++        }
++
++        if (reply != null && id != null) {
++            val out = JsonObject().apply {
++                addProperty("type", "mcp")
++                outer.get("session_id")?.let { add("session_id", it) }
++                add("payload", reply)
++            }
++            send(gson.toJson(out))
++        }
++    }
++
++    private fun result(id: JsonElement?, r: JsonObject): JsonObject = JsonObject().apply {
++        addProperty("jsonrpc", "2.0")
++        if (id != null) add("id", id)
++        add("result", r)
++    }
++    private fun error(id: JsonElement?, code: Int, msg: String): JsonObject = JsonObject().apply {
++        addProperty("jsonrpc", "2.0")
++        if (id != null) add("id", id)
++        add("error", JsonObject().apply { addProperty("code", code); addProperty("message", msg) })
++    }
++
++    private fun str(args: JsonObject, vararg keys: String): String {
++        keys.forEach { k -> args.get(k)?.let { if (it.isJsonPrimitive) return it.asString } }
++        return ""
++    }
++    private fun parseNumber(el: JsonElement): Int? {
++        if (!el.isJsonPrimitive) return null
++        val p = el.asJsonPrimitive
++        val txt = try { p.asString.trim() } catch (_: Exception) { "" }
++        txt.toIntOrNull()?.let { return it }
++        txt.toDoubleOrNull()?.let { return it.toInt() }
++        try { return p.asInt } catch (_: Exception) {}
++        try { return p.asDouble.toInt() } catch (_: Exception) {}
++        return null
++    }
++
++    /** 兼容不同服务端的参数名与嵌套：arguments.volume / value / parameters.volume / ... */
++    private fun int(args: JsonObject, default: Int, vararg keys: String): Int {
++        keys.forEach { k -> args.get(k)?.let { parseNumber(it)?.let { v -> return v } } }
++        // 有些实现把参数包在 parameters / properties / input 里
++        for (nest in listOf("parameters", "properties", "input", "params")) {
++            args.getAsJsonObject(nest)?.let { inner ->
++                keys.forEach { k -> inner.get(k)?.let { parseNumber(it)?.let { v -> return v } } }
++            }
++        }
++        // 最后兜底：任意单个数值型字段（排除 limit 之类）
++        for ((k, v) in args.entrySet()) {
++            if (k == "limit" || k == "max" || k == "count") continue
++            parseNumber(v)?.let { return it }
++        }
++        return default
++    }
++
++    /** 宽松匹配工具名，兼容不同服务端自定义命名 */
++    private fun executeTool(name: String, args: JsonObject): Pair<String, Boolean> {
++        val n = name.lowercase()
++        return try {
++            when {
++                n.contains("device_status") || n.contains("get_status") || n.contains("状态") ->
++                    controller.deviceStatus().toString() to false
++                n.contains("volume") || n.contains("音量") || n.contains("speaker") -> {
++                    if (suppressVolume()) {
++                        "本机已按语音指令执行音量调节，忽略服务端重复调用（当前 ${controller.getVolumePercent()}%）" to false
++                    } else {
++                        val v = int(args, -1, "volume", "level", "percent", "value", "target")
++                        if (v < 0) "设置音量失败：缺少 volume 参数(0-100)" to true
++                        else controller.setVolumePercent(v) to false
++                    }
++                }
++                n.contains("installed_apps") || n.contains("list_apps") || n.contains("get_apps") ||
++                    n.contains("app_list") || n.contains("应用列表") ->
++                    controller.appsText(int(args, 60, "limit", "max", "count")) to false
++                n.contains("open_app") || n.contains("launch_app") || n.contains("start_app") ||
++                    n.contains("打开应用") || n.contains("打开软件") -> {
++                    val q = str(args, "app", "app_name", "package", "packageName", "name", "value")
++                    val r = controller.openApp(q)
++                    r to r.startsWith("打开应用失败")
++                }
++                n.contains("make_call") || n.contains("call_phone") || n.contains("phone_call") ||
++                    n.contains("打电话") || n.contains("拨打电话") -> {
++                    val num = str(args, "number", "phone", "phone_number", "value")
++                    val r = controller.makeCall(num)
++                    r to r.startsWith("打电话失败")
++                }
++                n.contains("dial") || n.contains("拨号") -> {
++                    val num = str(args, "number", "phone", "phone_number", "value")
++                    val r = controller.dial(num)
++                    r to r.startsWith("拨号失败")
++                }
++                else -> "未知工具：$name。可用工具见 tools/list" to true
++            }
++        } catch (e: Exception) {
++            "工具执行异常：${e.message}" to true
++        }
++    }
++
++    /** 旧 IoT 协议：连接成功后主动上报 descriptors */
++    fun iotDescriptors(): String = gson.toJson(JsonObject().apply {
++        addProperty("type", "iot")
++        add("descriptors", JsonArray().apply {
++            add(JsonObject().apply {
++                addProperty("name", "AudioSpeaker")
++                addProperty("description", "手机媒体音量")
++                add("properties", JsonObject().apply {
++                    add("volume", JsonObject().apply { addProperty("type", "number") })
++                })
++                add("methods", JsonArray().apply {
++                    add(JsonObject().apply {
++                        addProperty("name", "SetVolume")
++                        addProperty("description", "设置音量 0-100")
++                    })
++                })
++            })
++        })
++    })
++
++    private fun handleIot(outer: JsonObject) {
++        val commands = outer.getAsJsonArray("commands") ?: return
++        val notes = mutableListOf<String>()
++        for (el in commands) {
++            if (!el.isJsonObject) continue
++            val c = el.asJsonObject
++            val label = listOf("method", "name", "command", "type")
++                .mapNotNull { c.get(it)?.asString }.joinToString(" ").lowercase()
++            val args = JsonObject().apply {
++                c.get("volume")?.let { add("volume", it) }
++                c.get("value")?.let { add("value", it) }
++                c.get("app")?.let { add("app", it) }
++                c.get("number")?.let { add("number", it) }
++                c.getAsJsonObject("parameters")?.entrySet()?.forEach { add(it.key, it.value) }
++            }
++            val toolName = when {
++                label.contains("volume") || label.contains("音量") -> "self.audio_speaker.set_volume"
++                label.contains("open") || label.contains("launch") -> "self.phone.open_app"
++                label.contains("call") -> "self.phone.make_call"
++                label.contains("app") -> "self.phone.get_installed_apps"
++                else -> ""
++            }
++            if (toolName.isNotEmpty()) {
++                if (toolName.contains("volume") && suppressVolume()) {
++                    notes.add("本机已按语音指令执行，忽略服务端重复 IoT 指令")
++                } else {
++                    val (r, _) = executeTool(toolName, args)
++                    notes.add(r)
++                }
++            }
++        }
++        onEvent("IoT 命令 ${commands.size()} 条 → ${notes.joinToString("; ").take(80)}")
++        val out = JsonObject().apply {
++            addProperty("type", "iot")
++            outer.get("session_id")?.let { add("session_id", it) }
++            add("states", JsonArray().apply {
++                add(JsonObject().apply {
++                    addProperty("name", "volume")
++                    addProperty("value", controller.getVolumePercent())
++                })
++            })
++        }
++        send(gson.toJson(out))
++    }
++}
+--- a/app/src/main/java/com/xiaozhi/ai/control/VoiceVolumeParser.kt
++++ b/app/src/main/java/com/xiaozhi/ai/control/VoiceVolumeParser.kt
+@@ -0,0 +1,111 @@
++package com.xiaozhi.ai.control
++
++/**
++ * 中文语音指令里的「音量」意图解析。
++ *
++ * 服务端不一定把「把音量调到 50」编排成 MCP tools/call（也可能只回一句 LLM 文本），
++ * 所以设备端直接对 STT 文本做本地意图识别最可靠 —— 与「退出/挂断」本地路由同一思路。
++ */
++object VoiceVolumeParser {
++
++    sealed class Intent {
++        data class Absolute(val value: Int) : Intent()
++        data class Relative(val delta: Int) : Intent()
++        object Query : Intent()
++        object None : Intent()
++    }
++
++    private val KEYWORDS = listOf(
++        "音量", "声音", "声量", "调大", "调小", "调高", "调低",
++        "大声", "小声", "静音", "大点声", "小点声", "媒体音量", "喇叭"
++    )
++
++    private val CN_DIGITS = mapOf(
++        '零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
++        '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9
++    )
++
++    /** 解析中文数字：五十=50、二十五=25、一百=100、十=10、百分之二十=20 */
++    private fun chineseNumber(s: String): Int? {
++        val t = s.removePrefix("百分之").removePrefix("百分")
++        if (t.isEmpty()) return null
++        var acc = 0
++        var cur = 0
++        var seen = false
++        for (c in t) {
++            when {
++                CN_DIGITS.containsKey(c) -> { cur = CN_DIGITS[c]!!; seen = true }
++                c == '百' -> { acc += (if (cur == 0) 1 else cur) * 100; cur = 0; seen = true }
++                c == '十' -> { acc += (if (cur == 0) 1 else cur) * 10; cur = 0; seen = true }
++                else -> return null
++            }
++        }
++        return if (seen) (acc + cur).coerceIn(0, 100) else null
++    }
++
++    /** 从文本里抽 0~100 的数值：50 / 50% / 百分之五十 / 五十 / 调到三十 */
++    private fun extractNumber(t: String): Int? {
++        // 阿拉伯数字（优先）
++        Regex("(\\d{1,3})").find(t)?.let { m ->
++            val v = m.groupValues[1].toIntOrNull()
++            if (v != null && v in 0..100) return v
++        }
++        // 「百分之X」
++        Regex("百分之([零〇一二两三四五六七八九十百]+)").find(t)?.let { m ->
++            chineseNumber("百分之" + m.groupValues[1])?.let { return it }
++        }
++        // 纯中文数字串（取最长的一段）
++        val cn = Regex("[零〇一二两三四五六七八九十百]+").findAll(t)
++            .map { it.value }.maxByOrNull { it.length }
++        if (cn != null) chineseNumber(cn)?.let { return it }
++        return null
++    }
++
++    fun parse(raw: String): Intent {
++        val t = raw.trim().replace(Regex("[，。！？、,.!?\\s%％]"), "")
++        if (t.isEmpty()) return Intent.None
++        // 必须带音量语义，避免「调到 50 度」「第三个」之类误触发
++        if (KEYWORDS.none { t.contains(it) }) return Intent.None
++
++        // 1. 静音 / 关闭声音
++        if (t.contains("静音") || t.contains("关闭声音") || t.contains("关掉声音") ||
++            t.contains("不要声音") || t.contains("没声音")) {
++            return Intent.Absolute(0)
++        }
++        // 2. 最大 / 最小（放在「调大」之前，避免「调到最大」被当成相对量）
++        if (t.contains("最大") || t.contains("最高") || t.contains("拉满") || t.contains("满音量")) {
++            return Intent.Absolute(100)
++        }
++        if (t.contains("最小") || t.contains("最低")) {
++            return Intent.Absolute(5)
++        }
++        // 3. 明确数值：调到50 / 设置为30 / 音量五十 / 百分之二十
++        //    关键：先剥掉「一点/一些/稍微」等相对量词，否则「音量调大一点」里的「一」
++        //    会被中文数字解析成 1，误把音量设成 1%。
++        val tNum = t.replace(Regex("一点点|一点|一些|稍微"), "")
++        val hasExplicitSet = t.contains("调到") || t.contains("调成") || t.contains("调至") ||
++            t.contains("设置") || t.contains("设为") || t.contains("改成") ||
++            t.contains("百分之")
++        val hasArabic = Regex("\\d").containsMatchIn(tNum)
++        if (hasExplicitSet || hasArabic || t.contains("音量") || t.contains("声量")) {
++            extractNumber(tNum)?.let { return Intent.Absolute(it) }
++        }
++        // 4. 查询当前音量
++        if (t.contains("多少") || t.contains("几") || t.contains("当前") || t.contains("现在")) {
++            return Intent.Query
++        }
++        // 5. 相对调节
++        val small = t.contains("一点") || t.contains("一点点") || t.contains("稍微") ||
++            t.contains("一些") || t.contains("点")
++        val up = t.contains("调大") || t.contains("调高") || t.contains("大声") ||
++            t.contains("大点声") || t.contains("大点") || t.contains("开大") || t.contains("加大")
++        val down = t.contains("调小") || t.contains("调低") || t.contains("小声") ||
++            t.contains("小点声") || t.contains("小点") || t.contains("关小") ||
++            t.contains("减小") || t.contains("降低")
++        return when {
++            up -> Intent.Relative(if (small) 10 else 20)
++            down -> Intent.Relative(if (small) -10 else -20)
++            else -> Intent.Query   // 只提到「音量」没说怎么调，回读当前值
++        }
++    }
++}
+--- a/app/src/main/res/values/ids.xml
++++ b/app/src/main/res/values/ids.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <item name="portrait_asset_tag" type="id"/>
++</resources>

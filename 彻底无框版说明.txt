@@ -1,0 +1,59 @@
+小智 · 彻底无框版
+==================
+文件：小智_彻底无框版.apk（50MB，Release，v2 签名）
+签名证书 f16b9ce1… 与「小智_双视频版_无黑框.apk」完全一致 → **直接覆盖安装**，
+无需卸载、无需重填 OTA/WS 地址。
+
+一、为什么上版修完还剩一个框
+------------------------------
+上版只关掉了 Monet 动态取色（整屏黑底变浅色）。但黑色/深色矩形还有三个
+独立来源，任意一个都能单独留下一圈框：
+
+① 系统栏层：MainActivity 仍调用 enableEdgeToEdge()，且 ConversationScreen
+   里把 window.statusBarColor 设成 Color.Transparent。内容画到系统栏后面、
+   系统栏透明，部分 ROM 会露窗口底色或自动叠一层半透明黑对比 scrim，
+   表现为上下/四周的黑色带。
+② VideoView 层：VideoView 内部是 SurfaceView，其 surface 默认**不透明黑**。
+   setBackgroundColor(TRANSPARENT) 只改 View 背景，改不了 surface；只要视频
+   与容器有 1px 比例舍入误差，letterbox 区域就是黑的。
+③ 素材层：说话视频源画面是灰渐变底 (206,207,212)，待机是白底
+   (247,247,255)。界面变浅后，待机融进背景了，但说话那块灰底仍是清晰的
+   矩形框，看起来就是"还有一个框"。
+
+二、这版一次全去掉
+------------------
+1) themes.xml 显式固定窗口：windowBackground / colorBackground / statusBarColor /
+   navigationBarColor 全部 = #FFF8F9FF；windowLightStatusBar / NavigationBar = true；
+   enforceStatusBarContrast / enforceNavigationBarContrast = false（禁系统黑 scrim）。
+   MainActivity 去掉 enableEdgeToEdge()，Theme.kt 与 ConversationScreen 的
+   SideEffect 不再设透明，统一设浅色 + 浅色图标。
+2) AnimatedPortrait.MotionPlayer：holder.setFormat(PixelFormat.TRANSLUCENT)
+   让 surface 半透明；onPrepared 里 setVideoScalingMode(
+   VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) 有误差时裁切填满、不做
+   letterbox。这样任何未铺满区域透出的是浅色窗口底，不是黑。
+   仍不设 setZOrderOnTop，表情徽章/波形/柔光特效层照常盖在视频之上。
+3) 两段视频底色统一到与 App 完全一致的浅色渐变 (248,249,255)→(251,245,255)：
+   逐帧按"与背景色距离"做软权重提亮，人物像素保持不动（白衬衫/深裙/肤色
+   均保留），只把背景与上下补边换成浅色；说话视频上下补边区域直接铺平，
+   连源视频自带的顶部渐变高光留下的淡灰横带也抹掉了。
+   仍是两个 MP4、仍是直接播放，无抠像、无音轨、760×1240 / 24fps 原速。
+
+三、验证
+--------
+JDK 17.0.21 + Gradle 8.11.1 + Android SDK 全量重建，
+:app:assembleRelease BUILD SUCCESSFUL。
+已验证：v2 签名、新旧证书 SHA-256 一致、APK 内两段 MP4 与源素材 MD5 逐字节一致、
+aapt2 dump resources 确认主题 11 项窗口属性全部生效、
+dex 内 setFormat / setVideoScalingMode / isAppearanceLightNavigationBars /
+ensureBuiltin / ThreeButtonBar / startWakeMonitor / McpHandler 齐全。
+预览「彻底无框版预览.png」为新底色视频帧贴到浅色 App 背景上的示意，非真机截图。
+
+四、边界（如实说）
+------------------
+· 未做真机实测（这边没有安卓设备）。系统栏与 SurfaceView 的表现因 ROM 而异，
+  这版从窗口主题、surface 格式、视频素材三层同时封死黑色来源；
+  装上后若仍有残留，请再发一张截图，我按位置直接定位是哪一层。
+· 两段取景不同（待机全身、说话到大腿），切换时人物大小仍会变化，这是源素材
+  构图差异，不是边框。
+· 说话视频人物被软提亮约 8 个灰阶（肤色 226,193,186 → 234,201,194），
+  目检无发白/失真；若你觉得偏亮，可以只做背景替换不提亮人物，告诉我即可。

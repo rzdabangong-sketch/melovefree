@@ -1,0 +1,81 @@
+小智 · 语音音量修复版 APK（直接覆盖安装）
+==========================================
+文件：小智_语音音量修复版.apk（54MB，Release，v2 签名，Android 10+，arm64/v7a）
+包名：com.xiaozhi.ai（同签名，配置保留）
+包含上一版全部能力：开始/待机/挂断三按钮、待机语音唤醒、GIF/WebP/MP4 动画导入、
+动态图形象、表情徽章、MCP 手机控制、退出/挂断语音指令、AEC+NS、OTA、自动重连。
+
+一、问题定位：手动有效、语音无效
+----------------------------------
+手动滑块能调音量 → AudioManager.setStreamVolume 在本机是生效的，
+PhoneController 本身没问题。断的是「语音指令 → 执行」这条链，可能有三处断点：
+
+  断点 A（最可能）：服务端没把「把音量调到50」编排成 MCP tools/call。
+    设备是 MCP server，工具列表必须服务端主动 tools/list 才拿得到；若网关
+    用了新版 discover 流程而我们回 -32601 后没降级、或工具发现时机不对，
+    服务端 LLM 就只会回一句文本，设备端永远收不到调用 → 音量不变。
+  断点 B：服务端确实发了 tools/call，但参数名/类型不是 volume:int。
+    原 int() 只认 toInt()/asInt，"50.0"、字符串 "50"、嵌套 parameters.volume
+    都会解析失败，回「缺少 volume 参数」，看起来就是没效果。
+  断点 C：服务端发的是无外层 type 的裸 JSON-RPC，原分发只认 type=mcp/iot，
+    ViewModel 的 handleTextMessage 又只处理 stt/llm/tts → 静默丢弃。
+
+二、修复：三条路径全部打通 + 本地兜底
+--------------------------------------
+★ 核心：本地 STT 语音意图路由（不依赖服务端是否编排工具）
+  STT 文本先过 VoiceVolumeParser，识别到音量意图直接调 PhoneController，
+  和之前修「说退出没退出」是同一套机制，最可靠：
+    · 绝对值：把音量调到50 / 设置为30 / 音量五十 / 百分之二十 / 20%
+    · 相对值：调大一点(+10) / 调大(+20) / 小声点(-10) / 稍微大点(+10)
+    · 特殊：静音(0) / 最大(100) / 最小(5) / 「音量多少」回读当前值
+    · 执行结果以系统消息进聊天列表，如「语音调音量：音量已设置为 50%（目标 50%）」
+    · 返回 false 不阻断对话，服务端仍可正常回复
+  解析器 22 条口语用例全部通过；特别修掉「音量调大一点」里「一点」
+  被中文数字解析成 1 而误设成 1% 的 bug。
+
+★ 防止双调：本地执行后开 4 秒抑制窗口，服务端随后下发的
+  MCP tools/call 或 IoT commands 音量指令会被忽略并回「本机已按语音指令执行」，
+  避免「调大一点」本地 +10 一次、服务端再 +20 一次。
+
+★ 断点 B 修复：McpHandler.int() 增强为 parseNumber()，支持
+  整数/浮点/字符串数字/asInt/asDouble，兼容 volume/level/percent/value/target，
+  并支持嵌套 parameters/properties/input/params，最后还有任意数值字段兜底。
+
+★ 断点 C 修复：无外层 type 但含 method/jsonrpc 的消息现在也判定为控制消息，
+  WebSocketManager 走 MCPMessage 事件；ViewModel 的 handleTextMessage 的 else
+  分支也会转交 mcpHandler，不再静默丢弃。
+
+★ 执行侧加固：setVolumePercent 增加回读校验。若 setStreamVolume 后实际值
+  没变（勿扰/厂商策略/Android 15 媒体音量限制），自动用 adjustStreamVolume
+  逐档兜底；仍失败会返回明确错误文本「音量设置被系统拒绝：当前仍为 X%…」，
+  这样能区分「代码没跑」和「跑了但被系统挡了」。
+
+三、装上后怎么自证（不用连服务）
+--------------------------------
+主界面左上第二个图标（四个小方块）→「手机控制」→ 最下面
+「④ 测试语音音量指令」：输入「把音量调到50」点「执行这句」，
+音量真的变了、且显示执行结果，就说明解析器和控制器都通。
+然后再连服务说同样一句，若仍无效，说明服务端不回 stt 文本或识别成别的字，
+把界面上显示的识别文字发我，我按实际文本扩词表。
+
+四、验证记录
+------------
+JDK 17 + Gradle 8.11.1 + Android SDK(35 / 34 / NDK r27c / CMake 3.22.1)，
+:app:assembleRelease BUILD SUCCESSFUL（53 任务）。
+已验证：v2 签名、badging、权限（RECORD_AUDIO / MODIFY_AUDIO_SETTINGS /
+CALL_PHONE / QUERY_ALL_PACKAGES）、内置 WebP 14/10 帧动画、
+dex 内 VoiceVolumeParser / suppressRemoteVolume / parseNumber / 语音调音量 /
+测试语音音量指令 / 忽略服务端重复调用 / 裸 JSON-RPC / adjustStreamVolume /
+音量设置被系统拒绝 / ThreeButtonBar / startWakeMonitor / MotionAssets /
+VideoView / McpHandler / mapEmotion 全部齐全。
+语音指令解析器用 22 条口语样例做了规则自检，全部命中预期意图。
+
+五、边界（如实说）
+------------------
+· 未做真机实测：这边没有安卓设备，也没有可连的小智服务端做端到端联调。
+  本地路由依赖服务端回传 stt 文本；若识别结果差异大（如「调至五十」），
+  把识别文字发我扩词表即可。
+· 调节的是媒体流 STREAM_MUSIC，不影响铃声音量；勿扰模式或个别厂商策略
+  可能拒绝，此时会返回明确错误文本而不是静默失败。
+· 同时保留 MCP 通道：若服务端工具发现正常，仍可通过
+  self.audio_speaker.set_volume 直接调，参数兼容更宽了。

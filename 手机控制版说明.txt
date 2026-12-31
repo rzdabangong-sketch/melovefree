@@ -1,0 +1,85 @@
+小智 · 手机控制版 APK（直接安装）
+==================================
+文件：小智_手机控制版.apk（50MB，Release，v2 签名，Android 10+，arm64/v7a）
+包名：com.xiaozhi.ai（覆盖安装，配置保留；动态图形象与语音链路全部保留）
+
+一、根因：控制消息以前根本没人接
+----------------------------------
+原工程里 WebSocket 收到文本只发 TextMessage 事件，定义好的 MCPMessage 事件
+从未被触发；handleMCPMessage 也只是把消息塞进聊天记录、不回任何东西。
+于是服务端下发的 initialize / tools/list / tools/call 全部石沉大海，
+表现就是"安卓手机控制用不了"。
+
+这版按小智官方 MCP 协议（设备是 MCP server，服务端是 client）补齐：
+外层 {"type":"mcp","session_id":...,"payload":{JSON-RPC 2.0}}，
+回包同样用 type=mcp 包裹，id 原样回传。
+参考 xiaozhi-esp32 的 docs/mcp-protocol.md、docs/mcp-usage.md [citation:1][citation:2]
+
+二、实现了什么
+--------------
+· initialize → 返回 protocolVersion "2024-11-05"、capabilities.tools、serverInfo
+· tools/list → 返回 6 个真实工具及 inputSchema；新版网关带 _meta 时补
+  resultType/ttlMs/cacheScope 元数据
+· tools/call → 真正执行手机操作，回
+  result: { content:[{type:"text",text:"..."}], isError:false }；
+  失败时 isError:true 且文本说明原因
+· server/discover → 回 -32601，让双版本网关降级到 legacy 初始化流程
+· notifications/initialized 不回包
+· 旧 type=iot 也兼容：连接成功后主动上报 descriptors，收到 commands 逐条执行并回 states
+
+6 个工具（命名沿用官方 self.* 习惯，且做了宽松名/参数别名匹配）：
+  self.audio_speaker.set_volume    设置媒体音量 0-100（与官方音量工具同名同参）
+  self.get_device_status           回读音量、应用数、拨打权限、SDK 版本
+  self.phone.get_installed_apps    读取已装软件：名称 + 包名（支持 limit）
+  self.phone.open_app              按显示名模糊匹配或包名打开软件
+  self.phone.make_call             ACTION_CALL 直接拨打；无权限自动降级拨号盘
+  self.phone.dial                  ACTION_DIAL 打开系统拨号盘（无需权限）
+
+三、本地「手机控制」面板（不连服务也能测）
+------------------------------------------
+主界面左上第二个图标（四个小方块）打开面板：
+① 音量滑块 / -10 / +10 / 读取当前值
+② 读取软件 → 可点列表直接打开应用
+③ 输入号码 → 打开拨号盘 / 直接呼叫（首次会申请 CALL_PHONE）
+面板与 MCP 调用走同一套 PhoneController，本地能用的服务端就能用。
+工具执行记录也会以系统消息进聊天列表，方便看服务端有没有真的调到。
+
+四、权限
+--------
+新增 CALL_PHONE（运行时申请，未授权自动降级 ACTION_DIAL）、
+QUERY_ALL_PACKAGES（Android 11+ 读取完整应用列表），
+并加 <queries> LAUNCHER intent 作为包可见性兜底。
+原有 RECORD_AUDIO / MODIFY_AUDIO_SETTINGS / WRITE_SETTINGS 等不变。
+
+五、联调示例（对照服务端日志）
+------------------------------
+服务端下发：
+{"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}}
+{"type":"mcp","payload":{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}}
+{"type":"mcp","payload":{"jsonrpc":"2.0","id":3,"method":"tools/call",
+  "params":{"name":"self.audio_speaker.set_volume","arguments":{"volume":60}}}}
+设备回：
+{"type":"mcp","payload":{"jsonrpc":"2.0","id":3,"result":{
+  "content":[{"type":"text","text":"音量已设置为 60%（目标 60%）"}],"isError":false}}}
+同理 open_app {"app":"微信"}、make_call {"number":"10086"}。
+
+六、编译与验证
+--------------
+JDK 17 + Gradle 8.11.1 + Android SDK(35 / build-tools 34 / NDK r27c / CMake 3.22.1)，
+:app:assembleRelease BUILD SUCCESSFUL（53 任务）。
+已验证：v2 签名、aapt2 dump permissions 含 CALL_PHONE / QUERY_ALL_PACKAGES、
+badging（minSdk 29 / 双 ABI / 麦克风图标）、assets 内两个 animated WebP 仍在、
+dex 内含 McpHandler / PhoneController / 6 个工具名 / tools/call / server/discover /
+2024-11-05 / AnimatedImageDrawable / AcousticEchoCanceler。
+未做真机实测：这边没有安卓设备，也没有可连接的小智服务端做端到端 MCP 联调。
+装上后用本地面板即可验证执行侧；服务端侧若仍调不到，把控制面板结果与
+服务端日志里的 tools/list 内容发我，我按实际工具名对齐。
+
+七、边界（如实说）
+------------------
+· 音量是媒体流 STREAM_MUSIC，勿扰/厂商策略可能拒绝设置（会返回明确错误文本）。
+· 应用列表是"可启动的 launcher 应用"，不含无界面系统服务；Android 11+ 依赖
+  QUERY_ALL_PACKAGES 或 <queries> 可见性。
+· 打开应用/拨号需 App 在前台（Android 10+ 限制后台启动 Activity）；直接呼叫
+  还受系统默认拨号应用与双卡设置影响。
+· 动态图形象、连续对话、AEC+NS、OTA 激活、自动重连等前几版能力不变。
